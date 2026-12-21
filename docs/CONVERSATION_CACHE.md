@@ -37,6 +37,7 @@ prompt. A miss (evicted, expired, another model, a restart without persistence) 
 | `--session-min-free-mib N` | MiB | 4096 | no disk check | Disk floor for session SAVE files **and** every SSD-tier write (below). |
 | `--conversation-spill-persist` | switch | off | — | Persistent tier. Required for layer splits. |
 | `--conversation-spill-idle-s N` | seconds, 0–2³¹ | 20 | no idle writes | With persistence: after N s without a request, one conversation is written per quiet period. |
+| `--conversation-spill-ttl-s N` | seconds, ≥ 0 | 0 | never | With persistence only (without it the engine refuses to start). See [Age limit](#age-limit-opt-in). |
 
 Built in, **not** flags: a graceful stop starts its writes only within the first **12 s** after QUIT, and `server.py` waits **20 s**
 for the engine to exit before it terminates it (then 5 s, then a kill). `server.py --shutdown-timeout S` (0–300) only drains running
@@ -116,6 +117,26 @@ Disable: remove `--conversation-spill-persist`. The next start uses a temporary 
 adding the flag back adopts it again. Roll back to an older release: it does not read split groups and removes them as leftovers;
 single-GPU entries stay readable. To delete everything, stop the engine and remove `<root>/fp-*`; never remove files of a running
 engine.
+
+## Age limit (opt-in)
+
+`--conversation-spill-ttl-s N` removes a persistent entry once it was neither written nor read back **in full** for N seconds,
+for example `604800` (7 days) on a disk you do not want to keep week-old conversations on. Off by default: without it entries
+go only for the cap, the disk floor or a longer version of the same conversation.
+
+- The clock is the entry's index file time: set when the entry is published and again after a successful full read. A start,
+  a match that was not read, a read refused for RAM or a failed read does not renew it, so an entry renewed on disk is still
+  renewed after a restart.
+- It applies at the next start that opens the folder (before adoption), before each request is matched (in memory, no directory
+  scan), and when the engine falls idle. An idle engine that gets no request does not wake up for it, so removal can come later
+  than N; it never comes earlier.
+- Only this engine's own entries expire: never one being read, never a write in flight, never another replica's (peer) entries,
+  never RAM-parked conversations. A conversation still parked in RAM whose SSD copy expired is not written again until it
+  changes; a new turn writes a new snapshot as usual.
+- A clock set back (an entry dated in the future) restarts that entry's age instead of removing it.
+- It does not replace the cap or the disk floor; both stay in force.
+
+The start line shows it: `..., TTL 604800 s (K expired)`.
 
 ## Sizing
 

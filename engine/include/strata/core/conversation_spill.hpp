@@ -318,6 +318,8 @@ public:
         uint64_t loop_key = 0;
 #endif
         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
+        std::filesystem::file_time_type fresh{};         // TTL clock: published or last read back in full (the index's mtime)
+        int reading = 0;                                 // reads in flight: never expired under them
         bool peer = false;                               // parked by another replica: read-only here (never evicted, never deleted)
         ConversationCheckpoint live;                     // ids and images only
         std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
@@ -383,8 +385,19 @@ public:
         return ok;
     }
     bool persistent() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
+    /// --conversation-spill-ttl-s: a persistent tier's own entries go once they were neither published nor read back in full
+    /// for `seconds` (0: never).  Set before open().  `clock` (tests) replaces the file clock.
+    void set_ttl(int64_t seconds, std::function<std::filesystem::file_time_type()> clock = {}) {
+        std::lock_guard<std::mutex> lk(mu_);
+        ttl_s_ = seconds > 0 ? seconds : 0;
+        if (clock) now_ = std::move(clock);
+    }
+    /// Removes the own entries past the TTL (idle maintenance; also done at open and before every match).  How many went.
+    size_t expire() { std::lock_guard<std::mutex> lk(mu_); return expire_locked(); }
     /// valid entries the last start dropped (least recently used first) because they no longer fit the cap
     size_t dropped_to_fit() const { std::lock_guard<std::mutex> lk(mu_); return fitted_; }
+    /// own entries the last start found past the TTL (removed, not adopted)
+    size_t expired_at_start() const { std::lock_guard<std::mutex> lk(mu_); return expired_at_start_; }
     bool enabled() const { std::lock_guard<std::mutex> lk(mu_); return enabled_locked(); }
     size_t size() const { std::lock_guard<std::mutex> lk(mu_); return entries_.size(); }
     /// how many other replicas' folders are being read
@@ -459,6 +472,7 @@ public:
         }
         e.index_bytes = index;
         std::lock_guard<std::mutex> lk(mu_);
+        e.fresh = now_();
         budget_.finish(need, e.charge());
         e.used = ++tick_;
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
@@ -484,6 +498,7 @@ public:
     ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
+        expire_locked();   // (in memory, no directory scan: an expired entry is never offered)
         ConversationCache::Match m = best_locked(prompt, images, cvec
 #ifdef STRATA_WITH_LOOP
                                                  , loop_key
@@ -513,6 +528,7 @@ public:
         bool peer = false, keep = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            expire_locked();
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
             if ((later ? later->size() : 0) != entries_[i].parts() - 1) {
@@ -524,10 +540,7 @@ public:
             peer = entries_[i].peer;
             keep = peer || ns_.persistent();
             entries_[i].used = ++tick_;
-            if (!peer) {   // kept: a restart finds it again; the next spill that extends it replaces it
-                std::error_code ec;
-                std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
-            }
+            if (keep) ++entries_[i].reading;
             if (!keep) {
                 budget_.drop(entries_[i].bytes);
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
@@ -568,10 +581,15 @@ public:
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-        } else if (!ok && !short_of_ram) {
+        } else {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
-            if (i != SIZE_MAX) {
+            if (i != SIZE_MAX) --entries_[i].reading;
+            if (i != SIZE_MAX && ok && !peer) {   // read back in full: a restart finds it again, and its TTL starts over
+                entries_[i].fresh = now_();
+                std::error_code ec;
+                std::filesystem::last_write_time(meta_path(f), entries_[i].fresh, ec);
+            } else if (i != SIZE_MAX && !ok && !short_of_ram) {
                 if (entries_[i].peer) entries_.erase(entries_.begin() + (std::ptrdiff_t) i);   // (another replica's file stays)
                 else drop_locked(i);   // (a file that does not read back is not tried again; one refused for RAM is)
             }
@@ -901,6 +919,7 @@ private:
         struct Found { Entry e; fs::file_time_type t; };
         std::vector<Found> found;
         std::error_code ec;
+        if (!peer) fitted_ = expired_at_start_ = 0;
         std::vector<fs::path> all;
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
         if (ec) return 0;
@@ -921,6 +940,8 @@ private:
             if (!session_index_read(p.string(), kMaxIndex, b) || !decode_index(b, f.e, id, UINT64_MAX)) continue;
             f.t = fs::last_write_time(p, e2);
             if (e2) continue;
+            f.e.fresh = f.t;
+            if (!peer && overdue(f.e, now_())) { ++expired_at_start_; continue; }   // (its files go below, with the leftovers)
             bool complete = true;
             for (size_t k = 0; k < f.e.parts(); ++k) {
                 const auto path = f.e.part_file(k);
@@ -1029,6 +1050,7 @@ private:
             if (ok) {
                 std::lock_guard<std::mutex> lk(mu_);
                 e.used = ++tick_;
+                e.fresh = now_();
                 entries_.push_back(std::move(e));
                 budget_.finish(need, need);
                 if (serial_out) *serial_out = entries_.back().serial;
@@ -1076,6 +1098,23 @@ private:
             drop_locked(victim);
         }
         return true;
+    }
+    /// Own, idle, past the TTL.  A clock that went back (a stamp in the future) restarts the entry's TTL instead.
+    bool overdue(Entry& e, std::filesystem::file_time_type now) const {
+        if (!ttl_s_ || e.peer || e.reading) return false;
+        if (e.fresh == std::filesystem::file_time_type{} || e.fresh > now + std::chrono::minutes(5)) { e.fresh = now; return false; }
+        return now - e.fresh >= std::chrono::seconds(ttl_s_);
+    }
+    size_t expire_locked() {
+        if (!ttl_s_) return 0;
+        const auto now = now_();
+        size_t n = 0;
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (overdue(entries_[i], now)) {
+                drop_locked(i);
+                ++n;
+            }
+        return n;
     }
     /// --session-min-free-mib before a write reserves or evicts: room on the disk for this entry and every write still
     /// in flight, plus the floor.  A preflight, not a reservation: another program can still fill the disk afterwards.
@@ -1144,6 +1183,9 @@ private:
     }
     mutable std::mutex mu_;
     size_t fitted_ = 0;   // valid entries the start dropped to fit a smaller cap
+    int64_t ttl_s_ = 0;
+    size_t expired_at_start_ = 0;
+    std::function<std::filesystem::file_time_type()> now_ = [] { return std::filesystem::file_time_type::clock::now(); };
     SpillNamespace ns_;
     /// another replica's SSD tier folder (read-only) and where it lives
     struct Peer { std::filesystem::path path; std::unique_ptr<SpillNamespace> ns; };

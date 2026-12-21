@@ -1440,6 +1440,9 @@ struct Options {
     /// stop (QUIT / EOF) writes the rest, and a snapshot the RAM tier cannot take goes to the tier at once.  0: no idle writes (stop and oversized stay).
     int64_t conversation_spill_idle_s = 20;
     int64_t conversation_spill_mib = -1;
+    /// --conversation-spill-ttl-s N (with --conversation-spill-persist; 0 = off, the default): an own SSD entry neither published
+    /// nor read back in full for N seconds is removed (at start, before each match, and at idle).  RAM and peers are untouched.
+    int64_t conversation_spill_ttl_s = 0;
     bool session_save_reclaim = false;
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
@@ -1665,6 +1668,8 @@ void usage() {
                  "                       --layer-split; see docs/CONVERSATION_CACHE.md)\n"
                  "  --conversation-spill-idle-s N  --serve, with persist: write one conversation after N s without a\n"
                  "                       request (default 20; 0 = no idle writes)\n"
+                 "  --conversation-spill-ttl-s N  --serve, with persist: remove an own SSD entry neither written nor\n"
+                 "                       read back in full for N s (default 0 = never; e.g. 604800 = 7 days)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
@@ -4724,6 +4729,7 @@ int main(int argc, char** argv) {
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-min-tokens" ||
                  a == "--conversation-cache-park-gain" || a == "--conversation-spill-mib" ||
                  a == "--conversation-cache-rewind-keep" || a == "--conversation-spill-idle-s" ||
+                 a == "--conversation-spill-ttl-s" ||
                  a == "--session-min-free-mib" || a == "--memory-limit-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
@@ -4744,6 +4750,7 @@ int main(int argc, char** argv) {
             else if (a == "--session-min-free-mib") o.session_min_free_mib = number;
             else if (a == "--conversation-spill-mib") o.conversation_spill_mib = number;
             else if (a == "--conversation-spill-idle-s") o.conversation_spill_idle_s = number;
+            else if (a == "--conversation-spill-ttl-s") o.conversation_spill_ttl_s = number;
             else if (a == "--memory-limit-mib") o.memory_limit_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
@@ -5841,6 +5848,10 @@ int main(int argc, char** argv) {
                                  "GPUs, not \"24,12,6,6\" (got \"%s\")\n", n_dev - 1, o.layer_split.c_str());
             return 2;
         }
+    }
+    if (o.conversation_spill_ttl_s > 0 && !o.conversation_spill_persist) {
+        std::fprintf(stderr, "strata generate: --conversation-spill-ttl-s needs --conversation-spill-persist\n");
+        return 2;
     }
     bool multi_gpu = !split_devs.empty() && !split_same;   // cleared by --split-skip-if-fits before any stage loads
     // STRATA_PRIMARY_DEVICE: a later stage's list (`--split-device` values must be > 0) still assumes the
@@ -18510,6 +18521,7 @@ int main(int argc, char** argv) {
             }
             const uint64_t kMinCap = uint64_t(64) << 20;
             if (disk_ok && !stages.empty() && !persist_id) { why = "a layer split needs the model's fingerprint"; disk_ok = false; }
+            spill.set_ttl(o.conversation_spill_ttl_s);   // (applied at open, before adoption: expired entries are not counted)
             // a persistent tier is opened even on a disk that looks full: its own saved entries count as free space (size_cap)
             if (disk_ok && cap < kMinCap && !persist_id) { why = "the disk is full"; disk_ok = false; }
             if (!disk_ok) cap = 0;
@@ -18525,7 +18537,9 @@ int main(int argc, char** argv) {
                                                    (adopted == 1 ? "" : "s") + " adopted from the last run, " +
                                                    std::to_string(spill.bytes() >> 20) + " MiB" +
                                                    (spill.dropped_to_fit() ? ", " + std::to_string(spill.dropped_to_fit()) +
-                                                        " oldest dropped to fit the smaller tier" : "")).c_str() : "");
+                                                        " oldest dropped to fit the smaller tier" : "") +
+                                                   (o.conversation_spill_ttl_s > 0 ? ", TTL " + std::to_string(o.conversation_spill_ttl_s) +
+                                                        " s (" + std::to_string(spill.expired_at_start()) + " expired)" : "")).c_str() : "");
             } else {
                 std::fprintf(stderr, "strata serve: conversation cache: no SSD tier: %s\n", why.c_str());
             }
@@ -21341,6 +21355,7 @@ int main(int argc, char** argv) {
 #endif
             // --conversation-spill-idle-s: no request for that long - write the live conversation, then the parked ones the SSD
             // tier lacks, one at a time, waiting that long again between them (a request that comes meanwhile waits for at most one write)
+            if (o.conversation_spill_ttl_s > 0) spill.expire();   // idle maintenance, apart from the idle writes
             spill_guard.next_period();   // (a request came in: what was short of space may be tried again)
             while (spill_persist_one && o.conversation_spill_idle_s > 0 &&
                    !in_cv.wait_for(lk, std::chrono::seconds(o.conversation_spill_idle_s), ready)) {
