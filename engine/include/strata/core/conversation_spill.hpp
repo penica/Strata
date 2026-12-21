@@ -360,6 +360,8 @@ public:
         return ok;
     }
     bool persistent() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
+    /// valid entries the last start dropped (least recently used first) because they no longer fit the cap
+    size_t dropped_to_fit() const { std::lock_guard<std::mutex> lk(mu_); return fitted_; }
     bool enabled() const { std::lock_guard<std::mutex> lk(mu_); return enabled_locked(); }
     size_t size() const { std::lock_guard<std::mutex> lk(mu_); return entries_.size(); }
     /// how many other replicas' folders are being read
@@ -386,50 +388,72 @@ public:
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
              uint64_t* serial_out = nullptr, const SessionWriteOptions& options = {}) {
         if (!image.stage_images.empty()) return put_split(image, id, error, serial_out, options);
-        const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
-        uint64_t serial = 0;
+        Entry e;
+        e.live = stub(image.live);
+        for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
+        e.cvec = image.cvec;
+#ifdef STRATA_WITH_LOOP
+        e.loop_key = image.loop_key;
+#endif
+        const bool keep = persistent();   // a persistent tier charges the index and keeps the prefix until this is published
+        const uint64_t index = keep ? encode_index(e, id).size() : 0;   // (its size does not depend on the values)
+        const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20) + index;   // payload, tables, index
+        uint64_t serial = 0, others = 0;
         std::filesystem::path f;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
+        auto admissible = [&] {   // (under the lock) checked again after the disk query, which runs without it
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
+            return !keep || room_beside_prefix_locked(image, need, error);
+        };
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!admissible()) return false;
+            others = budget_.reserved;
+            f = ns_.dir();
+        }
+        if (!space_ok(f, need, others, options, error)) return false;   // before anything is evicted
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!admissible()) return false;
             while (!budget_.reserve(need)) {
-                size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
-                for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
+                size_t victim = SIZE_MAX;   // a temporary tier: an entry this one extends goes first, then the least recently used
+                for (size_t i = 0; !keep && i < entries_.size() && victim == SIZE_MAX; ++i)
                     if (superseded_by(entries_[i], image)) victim = i;
-                if (victim == SIZE_MAX) victim = lru_locked();
+                if (victim == SIZE_MAX) victim = keep ? lru_except_locked(image) : lru_locked();
                 if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
                 drop_locked(victim);
             }
             serial = next_serial_++;
             f = ns_.file_for(serial);
         }
+        SessionWriteOptions o = options;   // the floor holds for the file, its index and the other writes in flight
+        if (o.min_free_bytes) o.min_free_bytes = sat(sat(o.min_free_bytes, index), others);
         size_t written = 0;
-        const bool ok = session_file_write(f.string(), image, id, written, error);
+        bool ok = false;
+        try {
+            ok = session_file_write(f.string(), image, id, written, error, o);
+        } catch (...) {
+            error = "the entry could not be written";
+        }
         if (!ok) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
         }
-        Entry e;
-        if (ok) {
-#ifdef STRATA_WITH_LOOP
-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.loop_key = image.loop_key;
-#else
-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
-#endif
-            e.live = stub(image.live);
-            for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
+        e.serial = serial; e.file = f; e.bytes = written;
+        if (ok && keep && !meta_write(f, e, id, options, error)) {   // outside the lock, like the session file
+            error = "the entry's index file could not be written: " + error;
+            ok = false;
         }
-        std::lock_guard<std::mutex> lk(mu_);
-        budget_.finish(need, ok ? written : 0);
-        if (ok && ns_.persistent() && !meta_write(f, e, id)) {
+        if (!ok) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-            budget_.drop(written);
-            error = "the entry's index file could not be written";
+            std::lock_guard<std::mutex> lk(mu_);
+            budget_.finish(need, 0);
             return false;
         }
-        if (!ok) return false;
+        e.index_bytes = index;
+        std::lock_guard<std::mutex> lk(mu_);
+        budget_.finish(need, e.charge());
         e.used = ++tick_;
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
         for (size_t i = entries_.size(); i-- > 0;)
@@ -781,9 +805,11 @@ private:
         }
         return b;
     }
-    static bool meta_write(const std::filesystem::path& f, Entry& e, const SessionFileIdentity& id) {
+    static bool meta_write(const std::filesystem::path& f, Entry& e, const SessionFileIdentity& id,
+                           const SessionWriteOptions& options, std::string& error) {
         const std::string b = encode_index(e, id);
         const std::filesystem::path m = meta_path(f);
+        if (!session_space_ok(m.string(), b.size(), options, error)) return false;
         std::filesystem::path t = m;
         t += ".tmp";
         {
@@ -817,7 +843,7 @@ private:
         const bool split = b.compare(0, 4, "SPM3") == 0, loop = b.compare(0, 4, "SPM2") == 0;
         if (!split && !loop && b.compare(0, 4, "SPM1") != 0) return false;
         Rd r{b, 4};
-        if (split) e.index_bytes = b.size();
+        e.index_bytes = b.size();   // every persistent entry is charged its index (put does the same)
         uint64_t total = 0;
         if (split) {
             if (b.size() < 16 || b.size() > cap) return false;
@@ -884,7 +910,9 @@ private:
             f.e.serial = serial;
             f.e.file = sess;
             std::string b;
-            if (!session_index_read(p.string(), kMaxIndex, b) || !decode_index(b, f.e, id, peer ? UINT64_MAX : budget_.cap)) continue;
+            // (decoded without the cap: a valid entry larger than a cap shrunk by disk pressure is listed, then dropped
+            // below to fit, never removed as if it were a leftover)
+            if (!session_index_read(p.string(), kMaxIndex, b) || !decode_index(b, f.e, id, UINT64_MAX)) continue;
             f.t = fs::last_write_time(p, e2);
             if (e2) continue;
             bool complete = true;
@@ -902,9 +930,10 @@ private:
             found.push_back(std::move(f));
         }
         if (!peer) {
+            std::sort(seen.begin(), seen.end());
             for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session without index, a leftover temporary)
                 if (p.filename() == ".lock") continue;
-                const bool listed = std::find(seen.begin(), seen.end(), p) != seen.end();
+                const bool listed = std::binary_search(seen.begin(), seen.end(), p);
                 if (!listed) { std::error_code e2; fs::remove_all(p, e2); }
             }
         }
@@ -920,10 +949,11 @@ private:
             }
             entries_.push_back(std::move(f.e));
         }
-        while (budget_.over() && entries_.size() > 1) {   // (the cap is now smaller than what was kept)
+        while (budget_.over() && !entries_.empty()) {   // (the cap is now smaller than what was kept)
             const size_t victim = lru_locked();
             if (victim == SIZE_MAX) break;
             drop_locked(victim);
+            ++fitted_;
         }
         return entries_.size();
     }
@@ -969,13 +999,23 @@ private:
         e.index_bytes = index.size();
         if (index.size() > kMaxIndex || e.bytes > UINT64_MAX - e.index_bytes) { error = "spill entry too large"; return false; }
         const auto need = e.charge();
+        uint64_t others = 0;
+        // Keep the last complete prefix until the replacement and its index are both published.
+        auto admissible = [&] {
+            if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
+            if (room_beside_prefix_locked(image, need, error)) return true;
+            error = "no room for a complete split entry";
+            return false;
+        };
         {
             std::lock_guard<std::mutex> lk(mu_);
-            // Keep the last complete prefix until the replacement and its index are both published.
-            uint64_t held = budget_.reserved;
-            for (const auto& old : entries_)
-                if (!old.peer && superseded_by(old, image)) held += old.charge();
-            if (need > budget_.cap || held > budget_.cap - need) { error = "no room for a complete split entry"; return false; }
+            if (!admissible()) return false;
+            others = budget_.reserved;
+        }
+        if (!space_ok(e.file.parent_path(), need, others, options, error)) return false;   // before anything is evicted
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!admissible()) return false;
             while (!budget_.reserve(need)) {
                 size_t victim = SIZE_MAX;
                 for (size_t i = 0; i < entries_.size(); ++i)
@@ -986,10 +1026,16 @@ private:
             }
         }
         bool ok = true;
+        uint64_t left = e.bytes;   // the stage files not written yet
         try {
             for (size_t k = 0; ok && k < parts; ++k) {
+                // the free-space floor holds for the rest of the group: before each part, room for it, the later
+                // parts and the index (rechecked per part: other writers can take space while the group is written)
+                SessionWriteOptions o = options;
+                left -= e.layout[k].bytes;
+                if (o.min_free_bytes) o.min_free_bytes = sat(sat(o.min_free_bytes, left), sat(e.index_bytes, others));
                 size_t written = 0;
-                ok = session_file_write(e.part_file(k).string(), part(k), part_id(e, id, k), written, error, options);
+                ok = session_file_write(e.part_file(k).string(), part(k), part_id(e, id, k), written, error, o);
                 if (ok && written != e.layout[k].bytes) { error = "spill size changed during capture"; ok = false; }
             }
             if (ok) ok = session_index_write(meta_path(e.file).string(), index, error, options);
@@ -1011,6 +1057,33 @@ private:
         budget_.finish(need, 0);
         return false;
     }
+    static uint64_t sat(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+    /// --session-min-free-mib before a write reserves or evicts: room on the disk for this entry and every write still
+    /// in flight, plus the floor.  A preflight, not a reservation: another program can still fill the disk afterwards.
+    static bool space_ok(const std::filesystem::path& dir, uint64_t need, uint64_t others, const SessionWriteOptions& options,
+                         std::string& error) {
+        if (!options.min_free_bytes) return true;
+        std::string why;
+        if (session_space_ok((dir / "space").string(), sat(need, others), options, why)) return true;
+        error = "kept the SSD tier as it is: " + why;
+        return false;
+    }
+    /// A persistent tier keeps every entry this one extends until it is published; false when both cannot fit.
+    bool room_beside_prefix_locked(const SavedConversation& image, uint64_t need, std::string& error) const {
+        uint64_t held = budget_.reserved;
+        for (const auto& old : entries_)
+            if (!old.peer && superseded_by(old, image)) held = sat(held, old.charge());
+        if (held <= budget_.cap && need <= budget_.cap - held) return true;
+        error = "no room for the longer snapshot beside its saved prefix (the prefix is kept)";
+        return false;
+    }
+    size_t lru_except_locked(const SavedConversation& image) const {
+        size_t b = SIZE_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!entries_[i].peer && !superseded_by(entries_[i], image) && (b == SIZE_MAX || entries_[i].used < entries_[b].used))
+                b = i;
+        return b;
+    }
     void drop_locked(size_t i) {
         if (entries_.at(i).peer) {   // another replica's file: only forgotten here, never deleted
             entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
@@ -1027,6 +1100,7 @@ private:
         return s;
     }
     mutable std::mutex mu_;
+    size_t fitted_ = 0;   // valid entries the start dropped to fit a smaller cap
     SpillNamespace ns_;
     /// another replica's SSD tier folder (read-only) and where it lives
     struct Peer { std::filesystem::path path; std::unique_ptr<SpillNamespace> ns; };

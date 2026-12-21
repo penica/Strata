@@ -1656,7 +1656,15 @@ void usage() {
                  "                       of its live tokens are past that point (the answer a client that strips reasoning\n"
                  "                       did not send back), skip parking it (default 0 = park; the suffix is re-read only\n"
                  "                       if that branch is revisited)\n"
-                 "  --session-min-free-mib N  --serve: disk space a SAVE must leave free (default 4096; 0 = no check)\n"
+                 "  --session-min-free-mib N  --serve: disk space a SAVE and every SSD-tier write must leave free\n"
+                 "                       (default 4096; 0 = no check)\n"
+                 "  --conversation-spill-dir DIR  --serve: the SSD tier's root (default <data>/conversation-spill)\n"
+                 "  --conversation-spill-mib N  --serve: SSD tier cap (default min(32 GiB, a quarter of the free disk);\n"
+                 "                       never into --session-min-free-mib; 0 = off)\n"
+                 "  --conversation-spill-persist  --serve: keep the SSD tier across restarts (opt-in; needed by\n"
+                 "                       --layer-split; see docs/CONVERSATION_CACHE.md)\n"
+                 "  --conversation-spill-idle-s N  --serve, with persist: write one conversation after N s without a\n"
+                 "                       request (default 20; 0 = no idle writes)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
@@ -18506,7 +18514,9 @@ int main(int argc, char** argv) {
                                         (persist_id ? " of other models or ended engines removed" : " of ended engines removed")).c_str() : "",
                              spill.persistent() ? (", kept across restarts: " + std::to_string(adopted) + " conversation" +
                                                    (adopted == 1 ? "" : "s") + " adopted from the last run, " +
-                                                   std::to_string(spill.bytes() >> 20) + " MiB").c_str() : "");
+                                                   std::to_string(spill.bytes() >> 20) + " MiB" +
+                                                   (spill.dropped_to_fit() ? ", " + std::to_string(spill.dropped_to_fit()) +
+                                                        " oldest dropped to fit the smaller tier" : "")).c_str() : "");
             } else {
                 std::fprintf(stderr, "strata serve: conversation cache: no SSD tier: %s\n", why.c_str());
             }
@@ -18552,7 +18562,10 @@ int main(int argc, char** argv) {
                 std::string e;
                 uint64_t serial = 0;
                 const auto t0 = Clock::now();
-                const bool ok = spill_id && spill.put(img, *spill_id, e, &serial);
+                // --session-min-free-mib holds for every write, not only for the cap sized at startup (#10706)
+                strata::core::SessionWriteOptions wo;
+                wo.min_free_bytes = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
+                const bool ok = spill_id && spill.put(img, *spill_id, e, &serial, wo);
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 if (ok) {
                     if (const auto en = spill.find(serial)) {

@@ -1,0 +1,147 @@
+# Conversation cache: RAM, SSD tier and restarts
+
+For operators of `server.py` serves. It covers what the engine keeps of a conversation between requests, where it is kept, how
+much space that takes, what survives a restart, and how to check each step in the engine log. All flags are engine arguments: put
+them in the config's `"args"` list or on the engine command line. The reference table is in [DETAILS.md](DETAILS.md#conversation-cache);
+layer splits are in [MULTI_GPU.md](MULTI_GPU.md).
+
+## What is kept, and where
+
+| Tier | Holds | Lives | Default |
+|---|---|---|---|
+| RAM cache | parked conversations (state + tokens), at most `--conversation-cache-slots` | host RAM, `--conversation-cache-mib` | on, sized from free RAM |
+| SSD tier, temporary | conversations the RAM cache evicts or cannot hold | `<root>/<pid>-<hex>/`, removed when the engine ends | on when a root exists |
+| SSD tier, persistent | the same, plus idle and stop writes, kept across restarts | `<root>/fp-<model fingerprint>/` | off (`--conversation-spill-persist`) |
+
+`<root>` is `--conversation-spill-dir`, else `<data>/conversation-spill` when `--pack` sits in `<data>/packs/<tag>`; with neither the
+SSD tier is off and the log says `no SSD tier: no data folder ...`.
+
+The files hold engine state and token ids, not chat text, but that state is **not encrypted** and can be large (about 1.2 GB per
+63K tokens on a 35B model). Use a private directory owned by the user that runs the engine (the engine creates it with mode 0700
+and its files 0600 on Linux) and keep it out of backups you share.
+
+**Clients keep their own history.** A cached conversation saves prefill time, nothing more: the client still sends the full
+prompt. A miss (evicted, expired, another model, a restart without persistence) only means the prompt is read again.
+
+## Controls
+
+| Flag | Unit, range | Default (omitted) | `0` | Notes |
+|---|---|---|---|---|
+| `--conversation-cache-mib N` | MiB, ≥ 0 | 40% of the RAM above `--conversation-cache-min-free-mib` once the model is loaded, at most 8192, in steps of 256; off under 1024 | RAM cache off | Large-RAM hosts usually set it. |
+| `--conversation-cache-slots N` | count, 0–2³¹ | 4 | none parked | Each slot holds one conversation. |
+| `--conversation-cache-min-tokens N` | tokens | 0 (park all) | park all | Keeps short side requests from evicting long ones. |
+| `--conversation-cache-min-free-mib N` | MiB | 2560 | no floor | RAM floor: parking is skipped when less than the snapshot plus this is available. |
+| `--memory-limit-mib N` | MiB | none | none | The container's RAM limit, when the engine cannot see it. |
+| `--conversation-spill-dir DIR` | path | `<data>/conversation-spill` | — | The SSD tier's root (see above). |
+| `--conversation-spill-mib N` | MiB, ≥ 0 | min(32 GiB, a quarter of the free disk) | SSD tier off | Never more than the free space above `--session-min-free-mib`; under 64 MiB the tier is off (`no SSD tier: the disk is full`). |
+| `--session-min-free-mib N` | MiB | 4096 | no disk check | Disk floor for session SAVE files **and** every SSD-tier write (below). |
+| `--conversation-spill-persist` | switch | off | — | Persistent tier. Required for layer splits. |
+| `--conversation-spill-idle-s N` | seconds, 0–2³¹ | 20 | no idle writes | With persistence: after N s without a request, one conversation is written per quiet period. |
+
+Built in, **not** flags: a graceful stop starts its writes only within the first **12 s** after QUIT, and `server.py` waits **20 s**
+for the engine to exit before it terminates it (then 5 s, then a kill). `server.py --shutdown-timeout S` (0–300) only drains running
+requests before that stop; it does not lengthen either deadline.
+
+Values are integers; a negative, fractional or out-of-range value stops the engine at start with `<flag> needs a nonnegative integer
+within range`.
+
+## What changes with this release
+
+Before, a layer-split serve (`--layer-split`) had no SSD tier at all: every restart read every conversation from token 0. Now, with
+`--conversation-spill-persist`:
+
+- **Layer splits qualify.** A split conversation is written as one session file per stage plus an index (`conv-N.session`,
+  `conv-N.s1.session`, …, `conv-N.meta`). The index is published last; a group missing a stage or its index is never read.
+  The folder is bound to the layout: another `--layer-split`, draft placement or any identity setting adopts nothing.
+- **Finished batch slots qualify at a graceful stop** (`--batch`): a slot whose last request completed and which RAM does not
+  already hold is written, unless it is still active, partial, waiting on another slot, marked unusable, or holds pictures.
+- **Disk floor on every write.** The existing `--session-min-free-mib` (unchanged default 4096) now also applies to each SSD
+  write, not only to the start's size cap, and a valid entry that no longer fits a smaller cap is dropped (oldest first, logged)
+  instead of being taken for a leftover. No new flag.
+
+Still best effort, by design:
+
+- Writes happen at idle and at a graceful stop. A layer split does **not** write RAM evictions or snapshots that are too large
+  for RAM; those are dropped as before. A crash or kill writes nothing new.
+- The 12 s stop window bounds when writes *start*. Long histories on a slow disk will not all fit; the idle writes are what cover
+  them, so give the engine idle time before a planned stop.
+- A tier too small for a history and its shorter saved version together keeps the shorter one.
+
+## Enable, verify, disable, roll back
+
+Minimal engine arguments (placeholders in `<>`):
+
+```sh
+strata --serve ... --layer-split auto --conversation-spill-persist \
+  --conversation-spill-dir <private dir on an SSD> --conversation-spill-mib 32768 --session-min-free-mib 4096
+```
+
+The same in a `server.py` config:
+
+```json
+{
+  "exe": "<build>/strata",
+  "args": ["--pack", "<pack dir>", "--layer-split", "auto",
+           "--conversation-spill-persist", "--conversation-spill-dir", "<private dir on an SSD>",
+           "--conversation-spill-mib", "32768", "--session-min-free-mib", "4096"],
+  "cwd": ".",
+  "tokenizer": "<pack dir>/tokenizer",
+  "model_name": "<model>",
+  "host": "127.0.0.1",
+  "port": 8080
+}
+```
+
+Verify in the engine log (`strata serve: conversation cache:` lines):
+
+| You want to see | Line |
+|---|---|
+| the tier and what the last run left | `SSD tier in <dir>, up to N MiB, kept across restarts: K conversations adopted from the last run, M MiB` (`, D oldest dropped to fit the smaller tier` when the start found less room) |
+| a write | `spilled N tokens to the SSD tier (idle\|stop\|direct\|background writer) in T ms; on SSD K, M MiB` |
+| what the stop wrote | `... (the live conversation, stop) written ...`, `... from slot S written ...`, `P parked conversations written to the SSD tier at stop in T s` |
+| a refused or failed write | `could not spill N tokens to the SSD tier (why): <reason>` |
+| real reuse after a restart | `read N tokens back from the SSD tier ...`, then `strata serve: prompt L tokens = R reused + X read` with R close to N |
+
+A missing `... written to the SSD tier at stop` summary after QUIT means the engine was ended before its stop writes finished.
+Leftovers of such an interrupted write (a stage file without index, a hidden `.conv-*.tmp`) are removed at the **next start that
+opens the folder for itself**; until then they take space. A start that cannot open the tier (disk full, the folder held by another
+engine) leaves them in place.
+
+Disable: remove `--conversation-spill-persist`. The next start uses a temporary per-process folder and leaves `fp-*` untouched, so
+adding the flag back adopts it again. Roll back to an older release: it does not read split groups and removes them as leftovers;
+single-GPU entries stay readable. To delete everything, stop the engine and remove `<root>/fp-*`; never remove files of a running
+engine.
+
+## Sizing
+
+The SSD budget is separate from the RAM budget: RAM decides what stays parked, the SSD tier what survives eviction and restarts.
+The tier's cap at start is
+
+```
+cap = min(--conversation-spill-mib, free space - --session-min-free-mib)      (omitted: min(32 GiB, free/4, free - floor))
+```
+
+and every write first checks that the rest of its entry, the other writes in flight and the floor still fit, so the floor holds
+when other programs fill the disk later. That is a check, not a reservation: a program writing at the same moment can still fill the
+disk; the failed write then removes its own files and the tier keeps what it had.
+
+Peak space: a longer version of a saved conversation is written **beside** its shorter one, which goes only once the new one is
+published. Budget at least one largest history on top of what you want kept.
+
+- **Shared system disk.** The default floor is 4096 MiB; a system disk shared with other programs may need more. For example
+  `--session-min-free-mib 15360` keeps 15 GiB free: with 35 GiB free at start and `--conversation-spill-mib 32768`, the tier
+  gets 20 GiB (35 - 15). When the disk fills up later, writes are skipped; at the next start the cap is smaller and the oldest
+  entries are dropped to fit.
+- **Dedicated volume.** Set `--conversation-spill-mib` to the volume's size minus a small floor (for example 1024), so the cap
+  and not the floor decides.
+- **RAM larger than the SSD budget.** Fine: at most the cap is written; the oldest entries make room.
+
+Several engines: a second engine of the same model on the same root gets a temporary folder (the persistent one is held). A
+persistent start **removes the `fp-*` folders of other models and settings** that no running engine holds; give each model its
+own `--conversation-spill-dir` if you switch models and want to keep both.
+
+## Tests
+
+The behaviour above is covered by `engine/src/core/conversation_spill_test.cpp` (adoption, partial groups, layout changes,
+replacement, disk floor with simulated free space, ENOSPC, retry) and `conversation_file_test.cpp`; they build with
+the engine's CPU tests (`ctest -R conversation`).

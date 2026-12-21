@@ -1125,17 +1125,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     if (!encoded_size(image, sources, total, error)) return false;
     const uint64_t payload = total - kHeader - kTrailer;
     st.error = SessionError::io;
-    if (opt.min_free_bytes) {
-        uint64_t avail = 0;
-        if (!free_space(path, avail)) { error = "session file: cannot read the free disk space for " + path; return false; }
-        if (avail < total || avail - total < opt.min_free_bytes) {
-            st.error = SessionError::storage;
-            error = "session file: not enough disk space (" + std::to_string(total >> 20) + " MiB plus a reserve of " +
-                    std::to_string(opt.min_free_bytes >> 20) + " MiB needed, " + std::to_string(avail >> 20) +
-                    " MiB free)";
-            return false;
-        }
-    }
+    if (!session_space_ok(path, total, opt, error, &st.error)) return false;
     Publisher pub;
     if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
     RawFile raw;
@@ -1206,8 +1196,27 @@ bool session_file_size(const SavedConversation& image, uint64_t& bytes, std::str
     return encoded_size(image, nullptr, bytes, error);
 }
 
+bool session_space_ok(const std::string& path, uint64_t need, const SessionWriteOptions& opt, std::string& error,
+                      SessionError* kind) {
+    if (!opt.min_free_bytes) return true;
+    if (kind) *kind = SessionError::io;
+    uint64_t avail = 0;
+    if (!(opt.free_space ? opt.free_space(path, avail) : free_space(path, avail))) {
+        error = "session file: cannot read the free disk space for " + path;
+        return false;
+    }
+    if (avail < need || avail - need < opt.min_free_bytes) {
+        if (kind) *kind = SessionError::storage;
+        error = "session file: not enough disk space (" + std::to_string(need >> 20) + " MiB plus a reserve of " +
+                std::to_string(opt.min_free_bytes >> 20) + " MiB needed, " + std::to_string(avail >> 20) + " MiB free)";
+        return false;
+    }
+    return true;
+}
+
 bool session_index_write(const std::string& path, const std::string& data, std::string& error,
                          const SessionWriteOptions& options) {
+    if (!session_space_ok(path, data.size(), options, error)) return false;
     Publisher pub;
     RawFile f;
     if (!pub.open(path, error) || !pub.create_temp(f, error)) return false;

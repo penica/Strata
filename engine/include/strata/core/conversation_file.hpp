@@ -161,7 +161,14 @@ struct SessionWriteOptions {
     SessionPhase phase;
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
+    // tests: replaces the free-space query of the preflight (false: the query failed)
+    std::function<bool(const std::string& path, uint64_t& available)> free_space;
 };
+
+// The preflight of `options.min_free_bytes` (0: no check, true): the disk holding `path` has `need` bytes plus the
+// reserve free.  False (with `error`) when it has not, or when the free space cannot be read.
+bool session_space_ok(const std::string& path, uint64_t need, const SessionWriteOptions& options, std::string& error,
+                      SessionError* kind = nullptr);
 
 // Spill reserves the whole group before it starts a write. This is the serialized size of one stage, including
 // the session header, tables and trailer. No payload data is copied.

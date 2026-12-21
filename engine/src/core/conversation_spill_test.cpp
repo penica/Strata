@@ -2,6 +2,7 @@
 #include "strata/core/conversation_spill.hpp"
 
 #include <algorithm>
+#include <tuple>
 #include <cerrno>
 #include <atomic>
 #include <chrono>
@@ -107,12 +108,13 @@ int main() {
             check(s.best(std::vector<int32_t>{10, 11, 0}, {}, true).tokens == 0, "LRU: the least recently used ({10,11}) went");
             check(s.best(std::vector<int32_t>{1, 2, 3, 4, 0}, {}, true).tokens == 4 && s.best(std::vector<int32_t>{20, 21, 0}, {}, true).tokens == 2 &&
                   s.best(std::vector<int32_t>{30, 31, 0}, {}, true).tokens == 2, "LRU: the read one and the others stay");
-            // supersede: the same conversation grown replaces its prefix; an entry that is no prefix is never removed for it
+            // supersede: the same conversation grown replaces its prefix once published.  A persistent tier keeps the prefix
+            // until then, so at the cap the room for both comes from the least recently used other entry ({20,21})
             const auto old = s.best(std::vector<int32_t>{1, 2, 3, 4, 0}, {}, true);
             const fs::path oldf = s.find(old.serial)->file;
-            check(s.put(img({1, 2, 3, 4, 5, 6}, 6), A, e) && s.size() == 3 && !fs::exists(oldf) && !s.find(old.serial), "supersede: P+Q replaces P");
-            check(s.best(std::vector<int32_t>{20, 21, 0}, {}, true).tokens == 2 && s.best(std::vector<int32_t>{30, 31, 0}, {}, true).tokens == 2,
-                  "supersede: entries that are no prefix stay");
+            check(s.put(img({1, 2, 3, 4, 5, 6}, 6), A, e) && s.size() == 2 && !fs::exists(oldf) && !s.find(old.serial), "supersede: P+Q replaces P");
+            check(s.best(std::vector<int32_t>{20, 21, 0}, {}, true).tokens == 0 && s.best(std::vector<int32_t>{30, 31, 0}, {}, true).tokens == 2,
+                  "supersede: the least recently used other entry makes the room; the newer stays");
             check(s.best(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 0}, {}, true).tokens == 6, "supersede: the grown one serves the resume");
         }
         {   // a snapshot parked in RAM that extends a spilled one deletes it (file, index file, entry) at once; a restart finds the newest
@@ -570,6 +572,107 @@ int main() {
         check(sp.put(b2, id, err) && sp.size() == held && resume(b2, open, later), "a longer history replaces its prefix once published");
         sp.close();
         check(sp.open(dir, 64 << 20, err, nullptr, &other, &adopted) && !adopted, "another stage layout adopts nothing");
+    }
+    {   // --session-min-free-mib on every write: simulated free space, never a full disk
+        constexpr uint64_t MiB = uint64_t(1) << 20, floor = 4096 * MiB;
+        uint64_t avail = UINT64_MAX / 4;
+        int queries = 0, fail_at = 0;   // fail_at: the n-th query of a write reports too little space (0: none)
+        SessionWriteOptions opt;
+        opt.min_free_bytes = floor;
+        opt.free_space = [&](const std::string&, uint64_t& out) { out = ++queries == fail_at ? floor : avail; return true; };
+        std::string err;
+        for (const auto& [need, have, ok, what] : std::vector<std::tuple<uint64_t, uint64_t, bool, const char*>>{
+                 {100, floor + 100, true, "exactly the floor left: written"}, {100, floor + 99, false, "a byte short: refused"},
+                 {100, 50, false, "less than the file itself: refused"}}) {
+            avail = have;
+            check(session_space_ok("x", need, opt, err) == ok, what);
+        }
+        SessionWriteOptions off = opt;
+        off.min_free_bytes = 0;
+        queries = 0;
+        check(session_space_ok("x", UINT64_MAX, off, err) && queries == 0, "floor 0: no check, no query");
+        SessionWriteOptions blind = opt;
+        blind.free_space = [](const std::string&, uint64_t&) { return false; };
+        check(!session_space_ok("x", 1, blind, err) && err.find("cannot read") != std::string::npos, "a failed query refuses");
+        auto one = [](std::vector<int32_t> ids, uint8_t fill, size_t n = 1 << 20) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.gdn.assign(n, fill);
+            s.cvec = true;
+            return s;
+        };
+        auto two = [&](std::vector<int32_t> ids, uint8_t fill) {
+            SavedConversation s = one(ids, fill, 1 << 16), stage = s;
+            s.layer_hi = 20;
+            stage.layer_lo = 20;
+            stage.layer_hi = 40;
+            s.stage_images.push_back(stage);
+            return s;
+        };
+        const SessionFileIdentity id{31, 32};
+        ConversationSpill sp;
+        check(sp.open(root / "floor", 5 * MiB, err, nullptr, &id) && sp.persistent(), "floor: a persistent tier of 5 MiB");
+        avail = UINT64_MAX / 4;
+        check(sp.put(one({1, 2}, 1), id, err, nullptr, opt) && sp.put(two({5, 6}, 2), id, err, nullptr, opt), "floor: room: written");
+        const auto folder = sp.dir();
+        auto state = [&] {
+            std::vector<std::string> names;
+            for (const auto& f : fs::directory_iterator(folder)) names.push_back(f.path().filename().string());
+            std::sort(names.begin(), names.end());
+            return std::make_tuple(sp.size(), sp.bytes(), sp.budget().reserved, names);
+        };
+        auto intact = [&] {
+            return sp.best(std::vector<int32_t>{1, 2, 0}, {}, true).tokens == 2 && sp.best(std::vector<int32_t>{5, 6, 0}, {}, true).tokens == 2;
+        };
+        const auto before = state();
+        // external pressure alone: refused before any eviction (this one needs the LRU entry's room), nothing changes
+        // (the 3 MiB one would need the LRU entry's room: a known refusal evicts nothing.  Later refusals use one that fits.)
+        for (const auto& [at, n, what] : std::vector<std::tuple<int, size_t, const char*>>{
+                 {1, 3 << 20, "space fell after startup: a single-stage write is refused, nothing evicted"},
+                 {2, 1 << 20, "space fell before the file: refused, nothing left"},
+                 {3, 1 << 20, "space fell before its index: refused, its file removed"}}) {
+            queries = 0;
+            fail_at = at;
+            check(!sp.put(one({9, 9, 9}, 3, n), id, err, nullptr, opt) && state() == before && intact(), what);
+        }
+        for (const auto& [at, what] : std::vector<std::pair<int, const char*>>{
+                 {1, "split: space fell after startup: refused, nothing evicted"}, {2, "split: before stage 0: nothing left"},
+                 {3, "split: before stage 1: stage 0 removed, nothing published"}, {4, "split: before the index: nothing published"}}) {
+            queries = 0;
+            fail_at = at;
+            check(!sp.put(two({5, 6, 7}, 4), id, err, nullptr, opt) && state() == before && intact(), what);
+        }
+        fail_at = 0;
+        check(!sp.put(one({1, 2}, 1), id, err, nullptr, blind) && state() == before && intact(), "a failed space query: refused, intact");
+        SessionWriteOptions full = opt;
+        full.fault = [](const char* step) { return std::string(step) == "file_flush" ? ENOSPC : 0; };   // (the flush: small files never fill a block)
+        check(!sp.put(one({1, 2, 3}, 5), id, err, nullptr, full) && state() == before && intact(), "ENOSPC: refused, nothing left");
+        check(sp.put(two({5, 6, 7}, 4), id, err, nullptr, opt) && sp.size() == 2 && sp.best(std::vector<int32_t>{5, 6, 7, 0}, {}, true).tokens == 3,
+              "split: space came back: the retry replaces its prefix");
+        // a longer single-stage snapshot that cannot fit beside its prefix: skipped, the prefix is kept
+        check(!sp.put(one({1, 2, 3}, 6, 3 << 20), id, err, nullptr, opt) && err.find("prefix is kept") != std::string::npos &&
+              sp.best(std::vector<int32_t>{1, 2, 3, 0}, {}, true).tokens == 2, "tight cap: the prior snapshot stays");
+        check(sp.put(one({1, 2, 3}, 6), id, err, nullptr, opt) && sp.best(std::vector<int32_t>{1, 2, 3, 0}, {}, true).tokens == 3,
+              "a retry that fits replaces the prefix once published");
+        // writes in flight count: a second write during the first sees the first's reservation
+        bool nested = false;
+        int calls = 0;
+        SessionWriteOptions outer = opt;
+        outer.free_space = [&](const std::string&, uint64_t& out) {   // the 2nd query: the first's file write, reserved
+            out = UINT64_MAX / 4;
+            if (++calls == 2) {
+                nested = true;
+                SessionWriteOptions inner = opt;
+                inner.free_space = [&](const std::string&, uint64_t& o) { o = floor + 2 * MiB + MiB / 2; return true; };
+                check(!sp.put(one({40}, 7, 1 << 10), id, err, nullptr, inner), "a write in flight takes its share of the free space");
+            }
+            return true;
+        };
+        check(sp.put(one({41, 42}, 8), id, err, nullptr, outer) && nested, "the first write completes");
+        sp.close();
+        size_t adopted = 0;
+        check(sp.open(root / "floor", 5 * MiB, err, nullptr, &id, &adopted) && adopted == sp.size() && sp.bytes() <= 5 * MiB,
+              "restart: every published entry is adopted, charged with its index");
     }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
