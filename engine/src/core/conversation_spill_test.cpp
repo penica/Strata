@@ -674,6 +674,91 @@ int main() {
         check(sp.open(root / "floor", 5 * MiB, err, nullptr, &id, &adopted) && adopted == sp.size() && sp.bytes() <= 5 * MiB,
               "restart: every published entry is adopted, charged with its index");
     }
+    {   // SpillWriteGuard: the idle and stop writers' bookkeeping, driven as generate.cpp's spill_persist_one drives it
+        const SessionFileIdentity id{51, 52};
+        std::string err;
+        size_t adopted = 0;
+        ConversationSpill sp;
+        // a persistent tier for 7 of 12 conversations of 1 MiB: an entry is charged its file and index (about 1 MiB), a
+        // write reserves 1 MiB more for tables, so 6 entries and a write in flight fit in 8.5 MiB, 7 and one do not
+        check(sp.open(root / "guard", (uint64_t(17) << 20) / 2, err, nullptr, &id, &adopted),
+              "guard: persistent tier opened");
+        std::vector<SavedConversation> ram;
+        for (int c = 0; c < 12; ++c) {
+            SavedConversation s;
+            s.live.ids = {1000 + c, 7};
+            s.live.gdn.assign(1 << 20, (uint8_t) c);
+            s.cvec = true;
+            ram.push_back(s);
+        }
+        auto key = [](const SavedConversation& s) { return (uint64_t) s.live.ids[0] * 1000003ull + s.live.ids.size(); };
+        SpillWriteGuard g;
+        const auto on_tier = [&](uint64_t serial) { return sp.find(serial).has_value(); };
+        uint64_t avail = UINT64_MAX / 2;
+        SessionWriteOptions wo;
+        wo.min_free_bytes = 1;
+        wo.free_space = [&](const std::string&, uint64_t& out) { out = avail; return true; };
+        std::vector<int> writes(12, 0);
+        auto persist_one = [&]() -> bool {   // (spill_persist_one, without the copies and the logging)
+            std::vector<uint64_t> keys;
+            for (const auto& s : ram) keys.push_back(key(s));
+            g.keep_only(keys);
+            for (size_t i = 0; i < ram.size(); ++i) {
+                if (g.skip(key(ram[i]), on_tier, sp.persistent())) continue;
+                uint64_t serial = 0;
+                SessionError kind = SessionError::none;
+                if (sp.put(ram[i], id, err, &serial, wo, &kind)) {
+                    g.written(key(ram[i]), serial);
+                    ++writes[i];
+                    return true;
+                }
+                g.refused(key(ram[i]), kind == SessionError::storage);
+            }
+            return false;
+        };
+        auto idle_period = [&] { g.next_period(); int n = 0; while (persist_one()) ++n; return n; };
+        check(idle_period() == 12, "one pass writes each of the 12 once, however few the tier holds");
+        check(std::count(writes.begin(), writes.end(), 1) == 12, "...no conversation twice (R2 rewrote 8 of them, never 4)");
+        check(sp.size() == 7, "the tier keeps the last 7");
+        check(idle_period() == 0 && idle_period() == 0 && idle_period() == 0, "then quiet for later idle periods");
+        check(g.size() == 12, "bookkeeping: one state per parked conversation");
+        ram[2].live.ids.push_back(9);   // a new turn: a new state
+        check(idle_period() == 1 && writes[2] == 2, "a changed history is written again");
+        check(g.size() == 12, "the old state was forgotten (bounded by what is parked)");
+        ram.erase(ram.begin() + 11);
+        idle_period();
+        check(g.size() == 11, "a conversation that left RAM is forgotten");
+        // short of disk space: refused, retried once space returns, not in the same period
+        ram[5].live.ids.push_back(9);
+        avail = 0;
+        check(idle_period() == 0, "short of space: nothing written");
+        SessionError kind = SessionError::none;
+        uint64_t serial = 0;
+        check(!sp.put(ram[5], id, err, &serial, wo, &kind) && kind == SessionError::storage, "the refusal says: disk space");
+        avail = UINT64_MAX / 2;
+        check(!persist_one(), "same period: not tried again");
+        check(idle_period() == 1 && writes[5] == 2, "next period, with space back: written");
+        // a refusal for another reason is not retried in that state
+        ram[6].live.ids.push_back(9);
+        ram[6].live.gdn.assign(64 << 20, 1);   // larger than the whole tier
+        check(idle_period() == 0 && !sp.put(ram[6], id, err, &serial, wo, &kind) && kind == SessionError::none,
+              "larger than the tier: refused, not for space");
+        check(idle_period() == 0 && idle_period() == 0, "...and not retried in that state");
+        ram[6].live.gdn.assign(1 << 20, 1);
+        ram[6].live.gdn.shrink_to_fit();   // (the image is charged its capacity)
+        ram[6].live.ids.push_back(10);
+        check(idle_period() == 1, "its next state is written");
+        // a temporary tier: an entry gone from it may be written again (it was read back into RAM)
+        SpillWriteGuard t;
+        const auto none = [](uint64_t) { return false; };
+        t.written(77, 1);
+        check(!t.held(77, none, false) && !t.skip(77, none, false), "temporary tier: gone means eligible again");
+        t.written(78, 2);
+        check(!t.held(78, none, true) && t.skip(78, none, true), "persistent tier: gone means pushed out, not again");
+        t.clear();
+        check(t.size() == 0, "clear() forgets everything (#879)");
+        sp.close();
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

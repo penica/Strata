@@ -33,6 +33,7 @@
 #include <new>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <cstdio>
 #include <filesystem>
@@ -385,9 +386,13 @@ public:
     /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
     /// lock, under a budget reserved for it.
+    /// `*kind` (when given): SessionError::storage when it was refused or failed for disk space (the floor, or the disk full),
+    /// so the caller may try again once space returns; none otherwise.
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
-             uint64_t* serial_out = nullptr, const SessionWriteOptions& options = {}) {
-        if (!image.stage_images.empty()) return put_split(image, id, error, serial_out, options);
+             uint64_t* serial_out = nullptr, const SessionWriteOptions& options = {}, SessionError* kind = nullptr) {
+        SessionError none = SessionError::none, &why = kind ? *kind : none;
+        why = SessionError::none;
+        if (!image.stage_images.empty()) return put_split(image, id, error, serial_out, options, why);
         Entry e;
         e.live = stub(image.live);
         for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
@@ -411,7 +416,7 @@ public:
             others = budget_.reserved;
             f = ns_.dir();
         }
-        if (!space_ok(f, need, others, options, error)) return false;   // before anything is evicted
+        if (!space_ok(f, need, others, options, error)) { why = SessionError::storage; return false; }   // before any eviction
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!admissible()) return false;
@@ -430,8 +435,10 @@ public:
         if (o.min_free_bytes) o.min_free_bytes = sat(sat(o.min_free_bytes, index), others);
         size_t written = 0;
         bool ok = false;
+        SessionStatus st;
         try {
-            ok = session_file_write(f.string(), image, id, written, error, o);
+            ok = session_file_write(f.string(), image, id, written, error, o, &st);
+            if (!ok && st.error == SessionError::storage) why = SessionError::storage;
         } catch (...) {
             error = "the entry could not be written";
         }
@@ -440,7 +447,7 @@ public:
             std::filesystem::remove(f, ec);
         }
         e.serial = serial; e.file = f; e.bytes = written;
-        if (ok && keep && !meta_write(f, e, id, options, error)) {   // outside the lock, like the session file
+        if (ok && keep && !meta_write(f, e, id, options, error, &why)) {   // outside the lock, like the session file
             error = "the entry's index file could not be written: " + error;
             ok = false;
         }
@@ -806,10 +813,10 @@ private:
         return b;
     }
     static bool meta_write(const std::filesystem::path& f, Entry& e, const SessionFileIdentity& id,
-                           const SessionWriteOptions& options, std::string& error) {
+                           const SessionWriteOptions& options, std::string& error, SessionError* kind = nullptr) {
         const std::string b = encode_index(e, id);
         const std::filesystem::path m = meta_path(f);
-        if (!session_space_ok(m.string(), b.size(), options, error)) return false;
+        if (!session_space_ok(m.string(), b.size(), options, error, kind)) return false;
         std::filesystem::path t = m;
         t += ".tmp";
         {
@@ -964,7 +971,7 @@ private:
         for (size_t k = 0; k < e.parts(); ++k) std::filesystem::remove(e.part_file(k), ec);
     }
     bool put_split(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
-                   uint64_t* serial_out, const SessionWriteOptions& options) {
+                   uint64_t* serial_out, const SessionWriteOptions& options, SessionError& why) {
         if (image.stage_images.size() >= kMaxStages) { error = "too many spill stages"; return false; }
         Entry e;
         e.cvec = image.cvec;
@@ -1012,7 +1019,7 @@ private:
             if (!admissible()) return false;
             others = budget_.reserved;
         }
-        if (!space_ok(e.file.parent_path(), need, others, options, error)) return false;   // before anything is evicted
+        if (!space_ok(e.file.parent_path(), need, others, options, error)) { why = SessionError::storage; return false; }
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!admissible()) return false;
@@ -1035,10 +1042,12 @@ private:
                 left -= e.layout[k].bytes;
                 if (o.min_free_bytes) o.min_free_bytes = sat(sat(o.min_free_bytes, left), sat(e.index_bytes, others));
                 size_t written = 0;
-                ok = session_file_write(e.part_file(k).string(), part(k), part_id(e, id, k), written, error, o);
+                SessionStatus st;
+                ok = session_file_write(e.part_file(k).string(), part(k), part_id(e, id, k), written, error, o, &st);
+                if (!ok && st.error == SessionError::storage) why = SessionError::storage;
                 if (ok && written != e.layout[k].bytes) { error = "spill size changed during capture"; ok = false; }
             }
-            if (ok) ok = session_index_write(meta_path(e.file).string(), index, error, options);
+            if (ok) ok = session_index_write(meta_path(e.file).string(), index, error, options, &why);
             if (ok) {
                 std::lock_guard<std::mutex> lk(mu_);
                 e.used = ++tick_;
@@ -1245,6 +1254,50 @@ private:
     std::vector<Done> done_;
     bool busy_ = false, stop_ = false;
     std::thread th_;   // (last: it starts once the rest exists)
+};
+
+/// What the idle and stop writers did, by conversation state (`key`: the same tokens, images and adapters):
+/// written (its serial, while the tier holds it), not to be written again in that state (a persistent tier pushed it out,
+/// or it was refused or failed for another reason), or refused for disk space (tried again in the next idle period).
+/// keep_only() bounds it to the states still parked.  One thread (the serve loop) only.
+class SpillWriteGuard {
+public:
+    /// true: `key` is on the tier (`on_tier(serial)`).  A written key the tier no longer holds is forgotten, and when the tier
+    /// is persistent (it keeps what it reads back, so the entry went for room or did not read back) not written again.
+    bool held(uint64_t key, const std::function<bool(uint64_t)>& on_tier, bool persistent) {
+        const auto it = done_.find(key);
+        if (it == done_.end()) return false;
+        if (on_tier(it->second)) return true;
+        done_.erase(it);
+        if (persistent) skip_[key] = kForGood;
+        return false;
+    }
+    /// true: not to be written now (on the tier, pushed out, refused in this state, or short of space in this period)
+    bool skip(uint64_t key, const std::function<bool(uint64_t)>& on_tier, bool persistent) {
+        if (held(key, on_tier, persistent)) return true;
+        const auto it = skip_.find(key);
+        return it != skip_.end() && (it->second == kForGood || it->second == period_);
+    }
+    void written(uint64_t key, uint64_t serial) { done_[key] = serial; skip_.erase(key); }
+    /// not written: `for_space` (SessionError::storage) is tried again next period; anything else not in this state
+    void refused(uint64_t key, bool for_space) { skip_[key] = for_space ? period_ : kForGood; }
+    /// a new idle period (a request came in between): refusals for space may be tried again
+    void next_period() { if (++period_ == kForGood) period_ = 0; }
+    /// forgets every state that is not in `keys` (the parked conversations and the live one)
+    void keep_only(std::vector<uint64_t> keys) {
+        std::sort(keys.begin(), keys.end());
+        auto in = [&](uint64_t k) { return std::binary_search(keys.begin(), keys.end(), k); };
+        for (auto it = done_.begin(); it != done_.end();) it = in(it->first) ? std::next(it) : done_.erase(it);
+        for (auto it = skip_.begin(); it != skip_.end();) it = in(it->first) ? std::next(it) : skip_.erase(it);
+    }
+    void clear() { done_.clear(); skip_.clear(); }
+    size_t size() const { return done_.size() + skip_.size(); }
+
+private:
+    static constexpr uint64_t kForGood = UINT64_MAX;
+    std::unordered_map<uint64_t, uint64_t> done_;   // key -> serial on the tier
+    std::unordered_map<uint64_t, uint64_t> skip_;   // key -> period refused for space, or kForGood
+    uint64_t period_ = 0;
 };
 
 }  // namespace strata::core

@@ -177,7 +177,7 @@ bool session_file_size(const SavedConversation& image, uint64_t& bytes, std::str
 // A spill index is published last, with the same private temporary file, flush and rename as its session files.
 // Reads refuse links and check the size on the opened file before allocating.
 bool session_index_write(const std::string& path, const std::string& data, std::string& error,
-                         const SessionWriteOptions& options = {});
+                         const SessionWriteOptions& options = {}, SessionError* kind = nullptr);
 bool session_index_read(const std::string& path, size_t limit, std::string& data);
 
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;

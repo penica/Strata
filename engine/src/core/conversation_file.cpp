@@ -1215,8 +1215,8 @@ bool session_space_ok(const std::string& path, uint64_t need, const SessionWrite
 }
 
 bool session_index_write(const std::string& path, const std::string& data, std::string& error,
-                         const SessionWriteOptions& options) {
-    if (!session_space_ok(path, data.size(), options, error)) return false;
+                         const SessionWriteOptions& options, SessionError* kind) {
+    if (!session_space_ok(path, data.size(), options, error, kind)) return false;
     Publisher pub;
     RawFile f;
     if (!pub.open(path, error) || !pub.create_temp(f, error)) return false;

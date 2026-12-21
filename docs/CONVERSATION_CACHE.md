@@ -58,13 +58,18 @@ Before, a layer-split serve (`--layer-split`) had no SSD tier at all: every rest
 - **Disk floor on every write.** The existing `--session-min-free-mib` (unchanged default 4096) now also applies to each SSD
   write, not only to the start's size cap, and a valid entry that no longer fits a smaller cap is dropped (oldest first, logged)
   instead of being taken for a leftover. No new flag.
+- **One pass of idle writes.** The idle writer writes each parked conversation once per state. One that a full persistent
+  tier pushes out is not written again until its conversation changes, so a tier smaller than the RAM cache keeps the most
+  recently written ones instead of rewriting the same few at every quiet period. A write refused for disk space is tried
+  again in the next quiet period (after a request) and at stop.
 
 Still best effort, by design:
 
 - Writes happen at idle and at a graceful stop. A layer split does **not** write RAM evictions or snapshots that are too large
   for RAM; those are dropped as before. A crash or kill writes nothing new.
 - The 12 s stop window bounds when writes *start*. Long histories on a slow disk will not all fit; the idle writes are what cover
-  them, so give the engine idle time before a planned stop.
+  them, so give the engine idle time before a planned stop. A stop that arrives during a long idle write waits for it, and the
+  server's fixed 20 s QUIT wait can run out first: then the engine is terminated and nothing more is written at that stop.
 - A tier too small for a history and its shorter saved version together keeps the shorter one.
 
 ## Enable, verify, disable, roll back
