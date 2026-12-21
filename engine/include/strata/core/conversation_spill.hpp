@@ -327,9 +327,12 @@ public:
     /// whose identity is `*persist` (model and config) are adopted (`*adopted` counts them, oldest use first), any other file of
     /// that folder is deleted.  The folders of other fingerprints go.  Reads leave the entries in place; a per-process folder
     /// (persist null, or the stable one held by another engine) behaves as before.
+    /// `size` (persistent only): the cap from the bytes of this tier's own adopted entries, validated and held exclusively -
+    /// they are disk the tier already has, so a tier that filled the disk to its floor keeps them across a restart.  Without
+    /// it, or for a per-process folder, `cap` stands.  Either way what exceeds the cap goes, oldest first (dropped_to_fit()).
     bool open(const std::filesystem::path& root, uint64_t cap, std::string& error, size_t* cleaned = nullptr,
               const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr,
-              const std::vector<std::filesystem::path>& peers = {}) {
+              const std::vector<std::filesystem::path>& peers = {}, const std::function<uint64_t(uint64_t)>& size = {}) {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         peers_.clear();
@@ -339,8 +342,10 @@ public:
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
-            const size_t n = adopt_locked(*persist, ns_.dir());
-            if (adopted) *adopted = n;
+            adopt_locked(*persist, ns_.dir());
+            if (size) budget_.cap = size(budget_.used);   // (used: the own adopted entries only, before any peer is listed)
+            fit_locked();
+            if (adopted) *adopted = entries_.size();
         }
         if (ok && persist) {   // the other replicas' folders: read-only, listed beside our own entries
             peer_id_ = *persist;
@@ -373,6 +378,7 @@ public:
         return n;
     }
     uint64_t bytes() const { std::lock_guard<std::mutex> lk(mu_); return budget_.used; }
+    uint64_t cap() const { std::lock_guard<std::mutex> lk(mu_); return budget_.cap; }
     SpillBudget budget() const { std::lock_guard<std::mutex> lk(mu_); return budget_; }
     Entry entry(size_t i) const { std::lock_guard<std::mutex> lk(mu_); return entries_.at(i); }
     /// the entry `serial` (a copy), if it is still listed
@@ -403,7 +409,7 @@ public:
         const bool keep = persistent();   // a persistent tier charges the index and keeps the prefix until this is published
         const uint64_t index = keep ? encode_index(e, id).size() : 0;   // (its size does not depend on the values)
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20) + index;   // payload, tables, index
-        uint64_t serial = 0, others = 0;
+        uint64_t serial = 0, others = 0, credit = 0;
         std::filesystem::path f;
         auto admissible = [&] {   // (under the lock) checked again after the disk query, which runs without it
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
@@ -414,17 +420,16 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             if (!admissible()) return false;
             others = budget_.reserved;
+            credit = eviction_credit_locked(image, need, keep);
             f = ns_.dir();
         }
-        if (!space_ok(f, need, others, options, error)) { why = SessionError::storage; return false; }   // before any eviction
+        // before any eviction: the space it would free for the cap counts; the real space is checked again per file after it
+        if (!space_ok(f, need, others, credit, options, error)) { why = SessionError::storage; return false; }
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!admissible()) return false;
             while (!budget_.reserve(need)) {
-                size_t victim = SIZE_MAX;   // a temporary tier: an entry this one extends goes first, then the least recently used
-                for (size_t i = 0; !keep && i < entries_.size() && victim == SIZE_MAX; ++i)
-                    if (superseded_by(entries_[i], image)) victim = i;
-                if (victim == SIZE_MAX) victim = keep ? lru_except_locked(image) : lru_locked();
+                const size_t victim = victim_locked(image, keep);
                 if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
                 drop_locked(victim);
             }
@@ -956,13 +961,15 @@ private:
             }
             entries_.push_back(std::move(f.e));
         }
-        while (budget_.over() && !entries_.empty()) {   // (the cap is now smaller than what was kept)
+        return entries_.size();
+    }
+    void fit_locked() {   // the cap is smaller than what was adopted: the least recently used go
+        while (budget_.over() && !entries_.empty()) {
             const size_t victim = lru_locked();
             if (victim == SIZE_MAX) break;
             drop_locked(victim);
             ++fitted_;
         }
-        return entries_.size();
     }
     // A split entry uses the same session format once per stage. The SPM3 index is the commit point.
     static void remove_files(const Entry& e) {
@@ -1006,7 +1013,7 @@ private:
         e.index_bytes = index.size();
         if (index.size() > kMaxIndex || e.bytes > UINT64_MAX - e.index_bytes) { error = "spill entry too large"; return false; }
         const auto need = e.charge();
-        uint64_t others = 0;
+        uint64_t others = 0, credit = 0;
         // Keep the last complete prefix until the replacement and its index are both published.
         auto admissible = [&] {
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
@@ -1018,16 +1025,14 @@ private:
             std::lock_guard<std::mutex> lk(mu_);
             if (!admissible()) return false;
             others = budget_.reserved;
+            credit = eviction_credit_locked(image, need, true);
         }
-        if (!space_ok(e.file.parent_path(), need, others, options, error)) { why = SessionError::storage; return false; }
+        if (!space_ok(e.file.parent_path(), need, others, credit, options, error)) { why = SessionError::storage; return false; }
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!admissible()) return false;
             while (!budget_.reserve(need)) {
-                size_t victim = SIZE_MAX;
-                for (size_t i = 0; i < entries_.size(); ++i)
-                    if (!entries_[i].peer && !superseded_by(entries_[i], image) &&
-                        (victim == SIZE_MAX || entries_[i].used < entries_[victim].used)) victim = i;
+                const size_t victim = victim_locked(image, true);
                 if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
                 drop_locked(victim);
             }
@@ -1069,11 +1074,13 @@ private:
     static uint64_t sat(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
     /// --session-min-free-mib before a write reserves or evicts: room on the disk for this entry and every write still
     /// in flight, plus the floor.  A preflight, not a reservation: another program can still fill the disk afterwards.
-    static bool space_ok(const std::filesystem::path& dir, uint64_t need, uint64_t others, const SessionWriteOptions& options,
-                         std::string& error) {
+    /// `credit`: what the cap's eviction would free first (eviction_credit_locked), never more than the write needs
+    static bool space_ok(const std::filesystem::path& dir, uint64_t need, uint64_t others, uint64_t credit,
+                         const SessionWriteOptions& options, std::string& error) {
         if (!options.min_free_bytes) return true;
         std::string why;
-        if (session_space_ok((dir / "space").string(), sat(need, others), options, why)) return true;
+        const uint64_t want = sat(need, others);
+        if (session_space_ok((dir / "space").string(), want > credit ? want - credit : 0, options, why)) return true;
         error = "kept the SSD tier as it is: " + why;
         return false;
     }
@@ -1086,12 +1093,34 @@ private:
         error = "no room for the longer snapshot beside its saved prefix (the prefix is kept)";
         return false;
     }
-    size_t lru_except_locked(const SavedConversation& image) const {
+    /// The entry the cap's eviction takes next for `image` (never a peer's): a persistent tier (`keep`) the least recently used
+    /// that is not a saved prefix of it; a temporary one an entry it extends first, then the least recently used.  `gone`:
+    /// entries already taken in a simulation.  SIZE_MAX: none left.
+    size_t victim_locked(const SavedConversation& image, bool keep, const std::vector<char>* gone = nullptr) const {
         size_t b = SIZE_MAX;
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].peer && !superseded_by(entries_[i], image) && (b == SIZE_MAX || entries_[i].used < entries_[b].used))
-                b = i;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].peer || (gone && (*gone)[i])) continue;
+            if (superseded_by(entries_[i], image)) {
+                if (keep) continue;   // (kept until this one is published)
+                return i;
+            }
+            if (b == SIZE_MAX || entries_[i].used < entries_[b].used) b = i;
+        }
         return b;
+    }
+    /// The bytes the cap's eviction would free for a write of `need` (the same victims, in the same order), nothing removed
+    uint64_t eviction_credit_locked(const SavedConversation& image, uint64_t need, bool keep) const {
+        std::vector<char> gone(entries_.size(), 0);
+        uint64_t used = budget_.used, credit = 0;
+        while (need <= budget_.cap && used + budget_.reserved > budget_.cap - need) {
+            const size_t v = victim_locked(image, keep, &gone);
+            if (v == SIZE_MAX) break;
+            gone[v] = 1;
+            const uint64_t c = entries_[v].charge();
+            used -= c < used ? c : used;
+            credit = sat(credit, c);
+        }
+        return credit;
     }
     void drop_locked(size_t i) {
         if (entries_.at(i).peer) {   // another replica's file: only forgotten here, never deleted

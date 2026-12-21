@@ -126,8 +126,14 @@ The tier's cap at start is
 cap = min(--conversation-spill-mib, free space - --session-min-free-mib)      (omitted: min(32 GiB, free/4, free - floor))
 ```
 
-and every write first checks that the rest of its entry, the other writes in flight and the floor still fit, so the floor holds
-when other programs fill the disk later. That is a check, not a reservation: a program writing at the same moment can still fill the
+where a persistent tier counts the entries it adopts from its own folder (complete, checked, held by this engine alone) as free
+space: they are disk it already has, so a tier that filled the disk down to the floor keeps them at the next start. Leftover and
+partial files are removed first and not counted, nor are other replicas' or other models' folders.
+
+Every write first checks that the rest of its entry, the other writes in flight and the floor still fit, counting what the
+cap's own eviction would free for it (the least recently used entries, never the shorter saved version of the same conversation);
+after that eviction the real free space is checked again for each file before it is written. So the floor holds when other
+programs fill the disk later, and a full tier keeps taking new conversations by replacing old ones. That is a check, not a reservation: a program writing at the same moment can still fill the
 disk; the failed write then removes its own files and the tier keeps what it had.
 
 Peak space: a longer version of a saved conversation is written **beside** its shorter one, which goes only once the new one is
@@ -135,8 +141,8 @@ published. Budget at least one largest history on top of what you want kept.
 
 - **Shared system disk.** The default floor is 4096 MiB; a system disk shared with other programs may need more. For example
   `--session-min-free-mib 15360` keeps 15 GiB free: with 35 GiB free at start and `--conversation-spill-mib 32768`, the tier
-  gets 20 GiB (35 - 15). When the disk fills up later, writes are skipped; at the next start the cap is smaller and the oldest
-  entries are dropped to fit.
+  gets 20 GiB (35 - 15). When **other programs** fill the disk later, writes the tier cannot make room for are skipped; at the
+  next start the cap is smaller and the oldest entries are dropped to fit (counted in the start line).
 - **Dedicated volume.** Set `--conversation-spill-mib` to the volume's size minus a small floor (for example 1024), so the cap
   and not the floor decides.
 - **RAM larger than the SSD budget.** Fine: at most the cap is written; the oldest entries make room.

@@ -759,6 +759,95 @@ int main() {
         check(t.size() == 0, "clear() forgets everything (#879)");
         sp.close();
     }
+    {   // a persistent tier on a disk it filled: restart sizing from its own entries, and eviction credit before a write
+        const SessionFileIdentity id{61, 62};
+        std::string err;
+        size_t adopted = 0;
+        const uint64_t M = uint64_t(1) << 20, floor = 64 * M, disk = floor + 6 * M;   // 6 MiB above the floor in all
+        auto img = [](std::vector<int32_t> ids, uint8_t fill) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.gdn.assign(1 << 20, fill);
+            s.live.gdn.shrink_to_fit();
+            s.cvec = true;
+            return s;
+        };
+        const fs::path own = root / "full" / spill_detail::persist_name(id.model);   // (not sp.dir(): the sizer runs under the tier's lock)
+        auto folder = [&](const ConversationSpill&) {   // what the tier's files take on the simulated disk
+            uint64_t n = 0;
+            std::error_code e2;
+            for (fs::directory_iterator it(own, e2), end; !e2 && it != end; it.increment(e2))
+                if (it->is_regular_file()) n += it->file_size();
+            return n;
+        };
+        ConversationSpill sp;
+        auto charge_sum = [](const ConversationSpill& t) {   // what the listed entries are charged
+            uint64_t n = 0;
+            for (uint64_t k = 1; k < 1000; ++k) if (const auto e = t.find(k)) n += e->charge();
+            return n;
+        };
+        uint64_t pressure = 0;   // other programs' use of the disk
+        SessionWriteOptions wo;
+        wo.min_free_bytes = floor;
+        wo.free_space = [&](const std::string&, uint64_t& out) {
+            const uint64_t used = folder(sp) + pressure;
+            out = used < disk ? disk - used : 0;
+            return true;
+        };
+        uint64_t sized_from = UINT64_MAX;
+        auto size = [&](uint64_t own) {   // as generate.cpp: min(configured 1 GiB, free + own - floor)
+            sized_from = own;
+            const uint64_t free_now = disk - folder(sp) - pressure;
+            return std::min<uint64_t>(1024 * M, free_now + own > floor ? free_now + own - floor : 0);
+        };
+        auto start = [&] { sp.close(); return sp.open(root / "full", 6 * M, err, nullptr, &id, &adopted, {}, size); };
+        check(start() && sp.cap() == 6 * M, "an empty folder: cap = free - floor");
+        uint64_t serial = 0;
+        SessionError kind = SessionError::none;
+        for (int c = 0; c < 4; ++c) check(sp.put(img({300 + c}, (uint8_t) c), id, err, &serial, wo, &kind), "filled while there is room");
+        const size_t kept = sp.size();
+        const uint64_t charged = sp.bytes();
+        check(kept >= 2 && disk - folder(sp) < floor + 2 * M, "the disk is now near its floor");
+        { std::ofstream junk(sp.dir() / "conv-99.session.tmp"); junk << "partial"; }   // a leftover is not owned data
+        for (int r = 0; r < 3; ++r)
+            check(start() && adopted == kept && sp.dropped_to_fit() == 0 && sized_from == charged,
+                  "restart: sized from the validated own entries only, nothing dropped, the same each time");
+        check(!fs::exists(sp.dir() / "conv-99.session.tmp"), "the leftover went at the first start");
+        pressure = 3 * M;   // another program took disk space meanwhile
+        check(start() && sp.dropped_to_fit() > 0 && sp.bytes() <= sp.cap(), "less space than before: the oldest go to fit");
+        pressure = 0;
+        check(start(), "restart with the space back");
+        // eviction credit: once the tier fills the disk to its floor, each next write fits only by evicting for it
+        bool all = true;
+        for (int c = 0; c < 6; ++c) all = sp.put(img({400 + c}, (uint8_t) c), id, err, &serial, wo, &kind) && all;
+        check(all && disk - folder(sp) < floor + 2 * M, "a tier full at the floor still takes new writes (the cap evicts for them)");
+        check(sp.size() <= 5 && disk - folder(sp) >= floor, "...the floor holds and the tier does not grow past the disk");
+        check(sp.best(std::vector<int32_t>{405, 0}, {}, true).tokens > 0, "the newest is on the tier");
+        // never the saved prefix: a longer snapshot that fits only by removing its own prefix is refused, the prefix kept
+        auto longer = img({405, 1}, 9);
+        longer.live.gdn.assign(7 << 19, 9);   // 3.5 MiB: fits the cap beside its prefix, not what eviction can free
+        longer.live.gdn.shrink_to_fit();
+        pressure = disk - floor - folder(sp);   // no room left: only eviction could make some
+        const size_t n_before = sp.size();
+        check(!sp.put(longer, id, err, &serial, wo, &kind) && kind == SessionError::storage && sp.size() == n_before,
+              "short beyond what eviction frees: refused for space, nothing evicted (external pressure)");
+        check(sp.best(std::vector<int32_t>{405, 1, 0}, {}, true).tokens > 0, "the prefix is still there");
+        pressure = 0;
+        // the recheck after eviction: space taken between the first check and the write refuses it cleanly
+        int q = 0;
+        auto real = wo.free_space;
+        wo.free_space = [&](const std::string& p, uint64_t& out) {
+            const bool ok = real(p, out);
+            if (++q >= 2) out = 0;   // (after the first check: another program filled the disk)
+            return ok;
+        };
+        const uint64_t used_before = sp.bytes();
+        check(!sp.put(img({500}, 5), id, err, &serial, wo, &kind) && kind == SessionError::storage,
+              "space gone after eviction: refused for space");
+        check(sp.bytes() <= used_before && sp.bytes() == charge_sum(sp), "the budget matches what is on the tier");
+        wo.free_space = real;
+        sp.close();
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
