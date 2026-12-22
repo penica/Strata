@@ -1,4 +1,5 @@
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/conversation_memory.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -1133,6 +1134,63 @@ int main() {
         check(m.tokens == 9 && m.live, "MAIN still restores in full");
         const auto s = cache.best(with(history, {40}), {}, true);
         check(s.tokens == (int64_t) history.size() - 2, "SUB resumes from its last turn boundary");
+    }
+    {
+        // ST-07 IR1 N1: a write to the SSD tier instead of a park drops the RAM copy it supersedes by the WRITTEN image's
+        // chain - here a copy a turn back whose tail the client re-rendered, superseded only through the checkpoint rule.
+        // A layer split's capture moves the caller's chain apart, so judging by that list (empty) missed it.
+        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
+        auto with = [](std::vector<int32_t> prefix, std::initializer_list<int32_t> more) {
+            prefix.insert(prefix.end(), more); return prefix;
+        };
+        const std::vector<int32_t> root = {1, 2, 3, 4}, turn1 = with(root, {20}), turn2 = with(turn1, {30, 1});
+        for (const bool split : {false, true}) {
+            ConversationCache cache(1 << 20, 4);
+            SavedConversation older = image({});
+            older.live.ids = with(turn1, {900, 1});                  // the reply as generated (re-rendered next turn)
+            older.checkpoints = {cp(root), cp(turn1)};
+            check(cache.put(std::move(older)), "N1: park the copy a turn back");
+            SavedConversation written = image({});
+            written.live.ids = with(turn2, {900, 2});
+            written.checkpoints = {cp(root), cp(turn1), cp(turn2)};
+            if (split) {   // (a split image: the top level is stage 0's, with the complete chain; the parts carry the ids too)
+                SavedConversation stage = written;
+                written.layer_hi = 20; stage.layer_lo = 20; stage.layer_hi = 40;
+                written.stage_images.push_back(std::move(stage));
+            }
+            check(cache.drop_superseded(written.live.ids, written.live.imgs, {}, written.cvec) == 0 && cache.size() == 1,
+                  "N1: by an emptied working chain the re-rendered copy is not found (the defect)");
+            check(conversation_drop_superseded_by_written(cache, written, false) == 0 && cache.size() == 1,
+                  split ? "N1: split, refused write: the shorter copy stays" : "N1: refused write: the shorter copy stays");
+            std::vector<size_t> gone;
+            check(conversation_drop_superseded_by_written(cache, written, true, &gone) == 1 && cache.size() == 0 &&
+                  gone.size() == 1 && gone[0] == 7,
+                  split ? "N1: split, written: the re-rendered copy goes by the written chain"
+                        : "N1: written: the re-rendered copy goes by the written chain");
+        }
+    }
+    {
+        // ST-07 IR1 finding 1: a split's RAM eviction for an SSD read takes the next victim only when it is on the SSD tier
+        // (the split eviction cannot write it); the same gate and loop as generate.cpp, with a forced shortfall.
+        auto run = [](bool oldest_saved, bool younger_saved) {
+            ConversationCache cache(1 << 20, 4);
+            check(cache.put(image({1, 1})) && cache.put(image({2, 2})), "gate: two parked");
+            auto on_ssd = [&](const SavedConversation& s) { return s.live.ids[0] == 1 ? oldest_saved : younger_saved; };
+            uint64_t freed_ram = 0;   // what the evictions gave back (never enough: the shortfall stays forced)
+            const EvictForRam r = evict_for_ram([] { return false; }, [&] { return std::optional<uint64_t>(freed_ram); },
+                [&]() -> size_t {
+                    const size_t b = cache.oldest_evictable_bytes();
+                    if (b == 0 || !conversation_split_victim_saved(cache, on_ssd) || !cache.evict_oldest()) return 0;
+                    freed_ram += b;
+                    return b;
+                }, cache.slots());
+            return std::make_pair(r.evicted, cache.size());
+        };
+        check(run(false, true) == std::make_pair(size_t(0), size_t(2)), "gate: unsaved oldest: nothing evicted, both stay");
+        check(run(true, false) == std::make_pair(size_t(1), size_t(1)), "gate: saved oldest goes, the unsaved one then stops it");
+        check(run(true, true) == std::make_pair(size_t(2), size_t(0)), "gate: both saved: both may go");
+        ConversationCache empty(1 << 20, 4);
+        check(!conversation_split_victim_saved(empty, [](const SavedConversation&) { return true; }), "gate: nothing parked: no victim");
     }
     {
         // holds(): what an idle batch slot holds is parked already (or a continuation of it is)

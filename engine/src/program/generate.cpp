@@ -18899,8 +18899,9 @@ int main(int argc, char** argv) {
             if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();
             // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
             // nothing the outgoing chain does not, apart from the tail this conversation rewrote).  A write to the SSD tier
-            // instead of a park (`to_disk`: idle, stop) drops the RAM copies only once it is written: a refused or failed write
-            // leaves them, and the stop's later writes can still save the shorter one.
+            // instead of a park (`to_disk`: idle, stop) drops the RAM copies only once it is written, by the written image
+            // (conversation_drop_superseded_by_written, below): a refused or failed write leaves them, and the stop's later
+            // writes can still save the shorter one.
             auto drop_older_copies = [&] {
                 if (std::getenv("STRATA_SUPERSEDE_DEBUG") != nullptr)
                     std::fprintf(stderr, "strata serve: supersede debug: parking %zu tokens, chain of %zu checkpoints, %zu parked\n%s",
@@ -19204,7 +19205,12 @@ int main(int argc, char** argv) {
                 }
                 if (disk_only) {   // write it to the persistent SSD tier now, then free it (not parked in RAM)
                     const bool ok = spill_direct(image, src.to_disk);   // (when it is not written, spill_ready or spill_write said why)
-                    if (ok && src.to_disk) drop_older_copies();
+                    if (src.to_disk) {   // judged by what was written: a split's working chain is moved apart here
+                        if (const size_t dropped = strata::core::conversation_drop_superseded_by_written(conversations, image, ok))
+                            std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
+                                                 "conversation once written; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies",
+                                         conversations.size());
+                    }
                     std::fprintf(stderr, "strata serve: conversation cache: %zu tokens%s %s the SSD tier in %.1f ms (not parked in RAM)\n",
                                  src.ids.size(), src.what.c_str(), ok ? "written to" : "not written to",
                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -28154,10 +28160,8 @@ int main(int argc, char** argv) {
                                     [&]() -> size_t {
                                         const size_t b = conversations.oldest_evictable_bytes();
                                         if (b == 0) return 0;
-                                        if (!stages.empty()) {
-                                            const auto* v = conversations.oldest_evictable();
-                                            if (!v || !spill_held(*v)) return 0;
-                                        }
+                                        if (!stages.empty() && !strata::core::conversation_split_victim_saved(conversations, spill_held))
+                                            return 0;
                                         if (!conversations.evict_oldest()) return 0;
                                         if (spill_writer) {   // (the victim went to the background writer: its memory is back once written)
                                             spill_writer->wait_idle();

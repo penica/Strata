@@ -1131,4 +1131,26 @@ private:
     std::function<void(SavedConversation&&)> sink_;   // P2: where an evicted conversation goes (set_evict_sink)
 };
 
+/// A write to the SSD tier instead of a park (idle, stop): the RAM copies it supersedes go only once it is written, judged
+/// by the written image itself - its live state and the complete checkpoint chain it carries - not by the caller's working
+/// list (a layer split's capture moves that apart).  `ok`: the write succeeded; a refused or failed one drops nothing, so
+/// the shorter copies stay for a later write.  Returns how many were dropped.
+inline size_t conversation_drop_superseded_by_written(ConversationCache& cache, const SavedConversation& written, bool ok,
+                                                      std::vector<size_t>* gone = nullptr) {
+    if (!ok) return 0;
+#ifdef STRATA_WITH_LOOP
+    return cache.drop_superseded(written.live.ids, written.live.imgs, written.checkpoints, written.cvec, gone, written.loop_key);
+#else
+    return cache.drop_superseded(written.live.ids, written.live.imgs, written.checkpoints, written.cvec, gone);
+#endif
+}
+
+/// A layer split's RAM eviction for an SSD read: its eviction cannot write a conversation, so the next victim may go only
+/// when `on_ssd` says it is on the SSD tier already.  False: nothing may go (the read is refused for RAM instead).
+template <class OnSsd>
+bool conversation_split_victim_saved(const ConversationCache& cache, OnSsd&& on_ssd) {
+    const SavedConversation* v = cache.oldest_evictable();
+    return v != nullptr && on_ssd(*v);
+}
+
 } // namespace strata::core
