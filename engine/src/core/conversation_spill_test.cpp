@@ -727,6 +727,22 @@ int main() {
         at(250 - 3600 + 100);
         check(!has({5}), "100 s after the rollback: expired");
         sp.close();
+        // a start under the minimum cap: only what is past the TTL goes; the fresh entries stay for a later start
+        at(0);
+        check(start(100) && sp.put(conv({6}, 4, 1 << 16), id, err), "ttl and minimum: an entry written at 0");
+        at(60);
+        const SessionReadLimits any;   // (a full read stamps the simulated time on disk; a write stamps the real one)
+        check(sp.put(conv({7}, 5, 1 << 16), id, err) && sp.size() == 2 &&
+              sp.take_serial(sp.best(std::vector<int32_t>{7, 0}, {}, true).serial, id, any, back, err),
+              "  ... and one written and read back in full at 60");
+        sp.close();
+        at(120);
+        sp.set_ttl(100, clock);
+        check(!sp.open(root / "ttl", 1 << 20, err, nullptr, &id, &adopted, {}, {}, 2 << 20) && sp.expired_at_start() == 1 &&
+              err.find("1 saved conversation kept") != std::string::npos, "under the minimum at 120: the expired one went, one kept");
+        sp.close();
+        check(start(100) && adopted == 1 && has({7}) && !has({6}), "a later start adopts the fresh one");
+        sp.close();
     }
     {   // SpillWriteGuard: the idle and stop writers' bookkeeping, driven as generate.cpp's spill_persist_one drives it
         const SessionFileIdentity id{51, 52};

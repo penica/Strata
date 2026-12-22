@@ -919,7 +919,7 @@ private:
         struct Found { Entry e; fs::file_time_type t; };
         std::vector<Found> found;
         std::error_code ec;
-        if (!peer) fitted_ = expired_at_start_ = 0;
+        if (!peer) expired_at_start_ = 0;   // (fitted_: reset by open())
         std::vector<fs::path> all;
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
         if (ec) return 0;
