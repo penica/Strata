@@ -2,6 +2,7 @@
 #include "strata/core/conversation_spill.hpp"
 
 #include <algorithm>
+#include <map>
 #include <tuple>
 #include <cerrno>
 #include <atomic>
@@ -841,6 +842,54 @@ int main() {
               "space gone after eviction: refused for space");
         check(sp.bytes() <= used_before && sp.bytes() == charge_sum(sp), "the budget matches what is on the tier");
         wo.free_space = real;
+        sp.close();
+    }
+    {   // A cap under the minimum (0, explicit, or computed after the own entries count) is no tier and deletes nothing
+        const fs::path sub = root / "subminimum";
+        const SessionFileIdentity id{41, 42};
+        const uint64_t M = uint64_t(1) << 20, minimum = 3 * M;   // (the engine uses 64 MiB; scaled to these 1 MiB entries)
+        std::string err;
+        size_t adopted = 0;
+        auto files = [&] {   // every file of the stable folder with its size (the lock aside)
+            std::map<std::string, uint64_t> out;
+            for (const auto& d : fs::recursive_directory_iterator(sub))
+                if (d.is_regular_file() && d.path().filename() != ".lock") out[d.path().string()] = d.file_size();
+            return out;
+        };
+        ConversationSpill sp;
+        check(sp.open(sub, 8 * M, err, nullptr, &id, &adopted, {}, {}, minimum) && sp.persistent(), "subminimum: a tier of 8 MiB");
+        for (int c = 0; c < 4; ++c) check(sp.put(conv({700 + c, 1}, (uint8_t) c), id, err), "subminimum: an entry written");
+        const size_t saved = sp.size();
+        sp.close();
+        const auto before = files();
+        check(saved == 4 && before.size() == 8, "subminimum: four entries (index and session file each) on the disk");
+        auto refused = [&](uint64_t cap, std::function<uint64_t(uint64_t)> size, const char* what) {
+            err.clear();
+            adopted = 99;
+            const bool opened = sp.open(sub, cap, err, nullptr, &id, &adopted, {}, size, minimum);
+            check(!opened && !sp.enabled() && sp.size() == 0 && sp.dropped_to_fit() == 0, what);
+            check(files() == before && err.find("under its") != std::string::npos && err.find("4 saved conversations kept") != std::string::npos,
+                  "  ... and every file is still there, the log says why");
+            sp.close();
+        };
+        refused(0, {}, "subminimum: cap 0: no tier");
+        refused(2 * M, {}, "subminimum: an explicit cap under the minimum: no tier");
+        refused(64 * M, [&](uint64_t) { return minimum - 1; }, "subminimum: a computed cap (after the own entries) under it: no tier");
+        uint64_t own = 0;
+        check(sp.open(sub, 64 * M, err, nullptr, &id, &adopted, {}, [&](uint64_t o) { own = o; return 8 * M; }, minimum) &&
+              adopted == 4 && sp.dropped_to_fit() == 0 && files() == before && own > 4 * M,
+              "subminimum: reopened with its budget restored: all four adopted, nothing lost");
+        sp.close();
+        check(sp.open(sub, 64 * M, err, nullptr, &id, &adopted, {}, [](uint64_t) { return minimum; }, minimum) &&
+              sp.cap() == minimum && sp.dropped_to_fit() > 0 && adopted + sp.dropped_to_fit() == 4 && sp.bytes() <= sp.cap(),
+              "subminimum: exactly the minimum is a tier: it opens, and the oldest go to fit (a valid reduction)");
+        const size_t left = sp.size();
+        sp.close();
+        check(sp.open(sub, 64 * M, err, nullptr, &id, &adopted, {}, [](uint64_t) { return 8 * M; }, minimum) &&
+              adopted == left && sp.dropped_to_fit() == 0, "subminimum: what the reduction kept is adopted again");
+        sp.close();
+        check(!sp.open(sub, 0, err, nullptr, &id, &adopted, {}, {}, minimum) && files().size() == 2 * left,
+              "subminimum: and a later refused start keeps that too");
         sp.close();
     }
     fs::remove_all(root, ec);

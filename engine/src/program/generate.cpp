@@ -18514,12 +18514,8 @@ int main(int argc, char** argv) {
             if (disk_ok && cap < kMinCap && !persist_id) { why = "the disk is full"; disk_ok = false; }
             if (!disk_ok) cap = 0;
             else if (!spill.open(root, cap, why, &cleaned, persist_id ? &*persist_id : nullptr, &adopted, {},
-                                 [&](uint64_t own) { return size_cap(avail + own); })) cap = 0;
-            else if ((cap = spill.cap()) < kMinCap) {   // (nothing of its own to keep, and no room for more)
-                spill.close();   // (releases the folder: its lock and, for a per-process one, its files)
-                why = "the disk is full";
-                cap = 0;
-            }
+                                 [&](uint64_t own) { return size_cap(avail + own); }, kMinCap)) cap = 0;
+            else cap = spill.cap();   // (an open tier is at least kMinCap; under it open() keeps the saved entries and fails)
             if (cap > 0) {
                 std::fprintf(stderr, "strata serve: conversation cache: SSD tier in %s, up to %llu MiB%s%s\n", spill.dir().string().c_str(),
                              (unsigned long long) (cap >> 20),

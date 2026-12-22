@@ -330,20 +330,37 @@ public:
     /// `size` (persistent only): the cap from the bytes of this tier's own adopted entries, validated and held exclusively -
     /// they are disk the tier already has, so a tier that filled the disk to its floor keeps them across a restart.  Without
     /// it, or for a per-process folder, `cap` stands.  Either way what exceeds the cap goes, oldest first (dropped_to_fit()).
+    /// `min_cap`: a final cap under it is no tier: open() then fails (with `error`) before anything is fitted, and leaves the
+    /// stable folder's valid entries on the disk for a later start with more room.
     bool open(const std::filesystem::path& root, uint64_t cap, std::string& error, size_t* cleaned = nullptr,
               const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr,
-              const std::vector<std::filesystem::path>& peers = {}, const std::function<uint64_t(uint64_t)>& size = {}) {
+              const std::vector<std::filesystem::path>& peers = {}, const std::function<uint64_t(uint64_t)>& size = {},
+              uint64_t min_cap = 0) {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         peers_.clear();
         budget_ = SpillBudget{cap, 0, 0};
         tick_ = 0;
         next_serial_ = 1;
+        fitted_ = 0;   // (this start's count, not the sum over every open)
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
             adopt_locked(*persist, ns_.dir());
             if (size) budget_.cap = size(budget_.used);   // (used: the own adopted entries only, before any peer is listed)
+        }
+        if (ok && budget_.cap < min_cap) {   // no tier: nothing is evicted for a tier that will not run
+            const size_t kept = entries_.size();
+            error = "the SSD tier would have " + std::to_string(budget_.cap >> 20) + " MiB, under its " +
+                    std::to_string(min_cap >> 20) + " MiB minimum" +
+                    (kept ? " (" + std::to_string(kept) + " saved conversation" + (kept == 1 ? "" : "s") + " kept on the disk)"
+                          : std::string());
+            entries_.clear();   // (forgotten here, not deleted: a stable folder keeps its files; a per-process one is empty)
+            budget_ = SpillBudget{0, 0, 0};
+            ns_.close();
+            return false;
+        }
+        if (ok && ns_.persistent()) {
             fit_locked();
             if (adopted) *adopted = entries_.size();
         }

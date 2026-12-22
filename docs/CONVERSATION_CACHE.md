@@ -33,7 +33,7 @@ prompt. A miss (evicted, expired, another model, a restart without persistence) 
 | `--conversation-cache-min-free-mib N` | MiB | 2560 | no floor | RAM floor: parking is skipped when less than the snapshot plus this is available. |
 | `--memory-limit-mib N` | MiB | none | none | The container's RAM limit, when the engine cannot see it. |
 | `--conversation-spill-dir DIR` | path | `<data>/conversation-spill` | — | The SSD tier's root (see above). |
-| `--conversation-spill-mib N` | MiB, ≥ 0 | min(32 GiB, a quarter of the free disk) | SSD tier off | Never more than the free space above `--session-min-free-mib`; under 64 MiB the tier is off (`no SSD tier: the disk is full`). |
+| `--conversation-spill-mib N` | MiB, ≥ 0 | min(32 GiB, a quarter of the free disk) | SSD tier off | Never more than the free space above `--session-min-free-mib`; under 64 MiB the tier is off (`no SSD tier: the disk is full`, or with persistence `no SSD tier: the SSD tier would have N MiB, under its 64 MiB minimum (K saved conversations kept on the disk)`). |
 | `--session-min-free-mib N` | MiB | 4096 | no disk check | Disk floor for session SAVE files **and** every SSD-tier write (below). |
 | `--conversation-spill-persist` | switch | off | — | Persistent tier. Required for layer splits. |
 | `--conversation-spill-idle-s N` | seconds, 0–2³¹ | 20 | no idle writes | With persistence: after N s without a request, one conversation is written per quiet period. |
@@ -142,7 +142,12 @@ published. Budget at least one largest history on top of what you want kept.
 - **Shared system disk.** The default floor is 4096 MiB; a system disk shared with other programs may need more. For example
   `--session-min-free-mib 15360` keeps 15 GiB free: with 35 GiB free at start and `--conversation-spill-mib 32768`, the tier
   gets 20 GiB (35 - 15). When **other programs** fill the disk later, writes the tier cannot make room for are skipped; at the
-  next start the cap is smaller and the oldest entries are dropped to fit (counted in the start line).
+  next start the cap is smaller and the oldest entries are dropped to fit (counted in the start line). The tier's own saved
+  entries count as room it already has, so a tier that filled the disk to the floor keeps its size across a restart.
+- **Too little room for any tier.** When the final cap would be under 64 MiB (an explicit small `--conversation-spill-mib`, or
+  a disk that other programs filled), the tier stays off for that run and **deletes nothing**: its saved conversations stay in
+  `fp-<fingerprint>/` and a later start with more room adopts them. `--conversation-spill-mib 0` turns the tier off without
+  opening the folder.
 - **Dedicated volume.** Set `--conversation-spill-mib` to the volume's size minus a small floor (for example 1024), so the cap
   and not the floor decides.
 - **RAM larger than the SSD budget.** Fine: at most the cap is written; the oldest entries make room.
