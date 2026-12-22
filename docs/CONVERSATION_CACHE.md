@@ -69,10 +69,11 @@ Still best effort, by design:
 - Writes happen at idle and at a graceful stop. A layer split does **not** write RAM evictions or snapshots that are too large
   for RAM; those are dropped as before. A crash or kill writes nothing new.
 - The 12 s stop window bounds when writes *start*. Long histories on a slow disk will not all fit; the idle writes are what cover
-  them, so give the engine idle time before a planned stop. A stop that arrives during an idle write waits for it; the 12 s
-  count from QUIT, so a write still running at 12 s is the last one (none starts after it would be cut off). An idle write
-  longer than the server's fixed 20 s QUIT wait is itself cut off: the engine is terminated, that entry is not published
-  (its previous version, if any, stays) and the next start removes its partial files.
+  them, so give the engine idle time before a planned stop. Both stop limits count from QUIT: writes start only within the
+  first 12 s (an idle write that was running when QUIT came finishes first and uses up part of them), and a write still running
+  at 16 s - that idle write, or the last stop write - is cancelled: nothing of it is published, its previous version (if any)
+  stays, and the engine exits on its own before the server's 20 s wait runs out. A cancelled write is lost for this stop;
+  the log shows it as a failed write with `cancelled`.
 - A tier too small for a history and its shorter saved version together keeps the shorter one.
 
 ## Enable, verify, disable, roll back

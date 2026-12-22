@@ -4109,6 +4109,18 @@ namespace {
 // The client-cancel flag for the prompt read (the engine half of #962/#3675): the stdin reader thread and the
 // in_shared stop flag live below where the E-9 on_chunk lambda needs the flag, so a file-scope atomic carries it.
 std::atomic<bool> g_prompt_stop_req{false};
+// When the serve loop's stdin reader saw QUIT or the end of stdin (steady_clock ticks; 0: not yet).  File scope for the
+// same reason: the reader is detached and the spill writes, declared before it, read it.  See kStopWriteS and kStopEndS.
+std::atomic<int64_t> g_quit_at{0};
+void note_quit() {
+    int64_t none = 0;
+    g_quit_at.compare_exchange_strong(none, std::chrono::steady_clock::now().time_since_epoch().count());
+}
+// A graceful stop's SSD-tier writes (--conversation-spill-persist), counted from QUIT: they start within kStopWriteS, and
+// one still running at kStopEndS - an idle write that was running when QUIT came, or the last stop write - is cancelled
+// (nothing of it is published), so the engine ends before server.py's ENGINE_QUIT_WAIT_S (20 s) runs out and kills it.
+constexpr double kStopWriteS = 12.0;
+constexpr double kStopEndS = 16.0;   // (an exit takes about 3 s after the stop's last line: R5, on a 2x RTX 3060 test machine)
 
 // STRATA_PEER_AUTONOMOUS runs a window with no host in it (include/strata/core/peer_autonomous_policy.hpp says when that is right):
 // no STRATA_ADAPT_OVERLAP=1 (the window would not wait for the adaptive copies; FORCE does not override), a main card of sm_120
@@ -18589,6 +18601,13 @@ int main(int argc, char** argv) {
                 // --session-min-free-mib holds for every write, not only for the cap sized at startup
                 strata::core::SessionWriteOptions wo;
                 wo.min_free_bytes = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
+                // after QUIT a write ends by kStopEndS, still running or not: then the engine exits on its own before the
+                // server's kill (ENGINE_QUIT_WAIT_S, 20 s), and the cut write leaves no files (its previous version stays)
+                wo.cancel = [] {
+                    const int64_t q = g_quit_at.load(std::memory_order_relaxed);
+                    return q && std::chrono::steady_clock::now() - std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(q)) >
+                                    std::chrono::duration<double>(kStopEndS);
+                };
                 const bool ok = spill_id && spill.put(img, *spill_id, e, &serial, wo, kind);
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 if (ok) {
@@ -21193,9 +21212,6 @@ int main(int argc, char** argv) {
             std::condition_variable cv;
             std::deque<std::string> lines;
             bool eof = false;
-            // when QUIT (or the end of stdin) was read, steady_clock ns (0: not yet): the stop's write window counts from
-            // it, not from when an idle write in progress lets the loop see the line
-            std::atomic<int64_t> quit_at{0};
         };
         const auto in_shared = std::make_shared<StdinShared>();
         std::atomic<bool>& stop_req = in_shared->stop_req;
@@ -21250,15 +21266,11 @@ int main(int argc, char** argv) {
                     st->stop_req.store(false);
                     g_prompt_stop_req.store(false);
                 }
-                if (l == "QUIT") {
-                    int64_t none = 0;
-                    st->quit_at.compare_exchange_strong(none, std::chrono::steady_clock::now().time_since_epoch().count());
-                }
+                if (l == "QUIT") note_quit();   // (the stop's write window counts from here, not from when an idle write ends)
                 st->lines.push_back(std::move(l));
                 st->cv.notify_one();
             }
-            int64_t none = 0;
-            st->quit_at.compare_exchange_strong(none, std::chrono::steady_clock::now().time_since_epoch().count());
+            note_quit();
             std::lock_guard<std::mutex> lk(st->mu);
             st->eof = true;
             st->cv.notify_one();
@@ -36212,9 +36224,8 @@ int main(int argc, char** argv) {
         // for the engine to end, counted from QUIT; so is this window.  An idle write that was running when QUIT came
         // finishes first and uses up part of it: no write starts once the window has passed (it would be cut off).
         if (spill_persist_one) {
-            constexpr double kStopWriteS = 12.0;
             const auto ts = Clock::now();
-            const int64_t quit_ns = in_shared->quit_at.load();
+            const int64_t quit_ns = g_quit_at.load();
             const auto from = std::min(ts, quit_ns ? std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(quit_ns)) : ts);
             const auto deadline = from + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(kStopWriteS));
             const bool idle_ok = !spill_writer || spill_writer->wait_idle_until(deadline);

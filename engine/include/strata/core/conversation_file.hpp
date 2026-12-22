@@ -163,6 +163,9 @@ struct SessionWriteOptions {
     std::function<int(const char* step)> fault;
     // tests: replaces the free-space query of the preflight (false: the query failed)
     std::function<bool(const std::string& path, uint64_t& available)> free_space;
+    // checked before each block, the flush and the publish: true ends the write - it fails ("cancelled", io) and the
+    // temporary file goes, so nothing of it is published.  A graceful stop uses it to end before the server's kill.
+    std::function<bool()> cancel;
 };
 
 // The preflight of `options.min_free_bytes` (0: no check, true): the disk holding `path` has `need` bytes plus the

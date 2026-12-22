@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <tuple>
 #include <cerrno>
 #include <atomic>
@@ -958,6 +959,49 @@ int main() {
         check(!sp.open(sub, 0, err, nullptr, &id, &adopted, {}, {}, minimum) && files().size() == 2 * left,
               "subminimum: and a later refused start keeps that too");
         sp.close();
+    }
+    {   // SessionWriteOptions::cancel (a graceful stop's end, 18 s after QUIT): a cancelled write publishes nothing
+        const fs::path cdir = root / "cancel";
+        const SessionFileIdentity id{51, 52};
+        std::string err;
+        size_t adopted = 0;
+        auto names = [&] {   // every file name of the folder (the lock aside), temporary ones included
+            std::set<std::string> out;
+            for (const auto& d : fs::directory_iterator(cdir / spill_detail::persist_name(id.model)))
+                if (d.path().filename() != ".lock") out.insert(d.path().filename().string());
+            return out;
+        };
+        int calls = 0, at = 0, cancelled = 0, completed = 0;
+        SessionWriteOptions wo;
+        wo.cancel = [&] { return ++calls >= at; };
+        for (int n = 1; n <= 40; ++n) {   // the n-th check stops it: from the first block to the publish, between stages, the index
+            for (const bool split : {false, true}) {
+                fs::remove_all(cdir, ec);
+                ConversationSpill sp;   // a fresh tier with a saved prefix of each kind
+                const bool ready = sp.open(cdir, 64 << 20, err, nullptr, &id, &adopted) &&
+                                   sp.put(conv({60, 1}, 1, 3 << 20), id, err) && sp.put(split2({61, 1}, 2, 3 << 20), id, err);
+                const auto before = names();
+                const uint64_t bytes = sp.bytes();
+                calls = 0; at = n;
+                const auto longer = split ? split2({61, 1, 7}, 3, 3 << 20) : conv({60, 1, 7}, 3, 3 << 20);
+                SessionError kind = SessionError::none;
+                if (sp.put(longer, id, err, nullptr, wo, &kind)) {   // fewer checks than n: it completes
+                    check(ready && calls < n && sp.size() == 2, "cancel: not asked to stop: written, replacing its prefix");
+                    ++completed;
+                    continue;
+                }
+                ++cancelled;
+                check(ready && kind != SessionError::storage && err.find("cancelled") != std::string::npos &&
+                      names() == before && sp.bytes() == bytes && sp.size() == 2,
+                      split ? "cancel: a split write stops: no file of it left, its prefix and the budget unchanged"
+                            : "cancel: a write stops: no file of it left, its prefix and the budget unchanged");
+                sp.close();
+                check(sp.open(cdir, 64 << 20, err, nullptr, &id, &adopted) && adopted == 2, "  ... and a restart adopts both prefixes");
+                sp.close();
+            }
+        }
+        check(cancelled > 4 && completed == 2 * 40 - cancelled && completed > 0, "cancel: every stopping point tried, then completion");
+        fs::remove_all(cdir, ec);
     }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
