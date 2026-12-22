@@ -683,21 +683,6 @@ int main() {
         ft now = t0;
         auto at = [&](int s) { now = t0 + std::chrono::seconds(s); };
         auto clock = [&] { return now; };
-        auto one = [](std::vector<int32_t> ids, uint8_t fill) {
-            SavedConversation s;
-            s.live.ids = ids;
-            s.live.gdn.assign(1 << 16, fill);
-            s.cvec = true;
-            return s;
-        };
-        auto two = [&](std::vector<int32_t> ids, uint8_t fill) {
-            SavedConversation s = one(ids, fill), stage = s;
-            s.layer_hi = 20;
-            stage.layer_lo = 20;
-            stage.layer_hi = 40;
-            s.stage_images.push_back(stage);
-            return s;
-        };
         const SessionFileIdentity id{41, 42};
         std::string err;
         size_t adopted = 0;
@@ -705,11 +690,11 @@ int main() {
         auto start = [&](int64_t ttl) { sp.close(); sp.set_ttl(ttl, clock); return sp.open(root / "ttl", 64 << 20, err, nullptr, &id, &adopted); };
         auto has = [&](std::vector<int32_t> ids) { ids.push_back(0); return sp.best(ids, {}, true).tokens > 0; };
         auto files = [&] { return std::distance(fs::directory_iterator(sp.dir()), fs::directory_iterator{}); };
-        check(start(0) && sp.put(one({1, 2}, 1), id, err), "ttl off: written");
+        check(start(0) && sp.put(conv({1, 2}, 1, 1 << 16), id, err), "ttl off: written");
         at(400 * 86400);
         check(has({1, 2}) && sp.expire() == 0, "ttl off (the default): nothing ever expires");
         at(0);
-        check(start(100) && adopted == 1 && sp.put(two({3, 4}, 2), id, err) && sp.size() == 2, "ttl 100 s: a split entry beside it");
+        check(start(100) && adopted == 1 && sp.put(split2({3, 4}, 2), id, err) && sp.size() == 2, "ttl 100 s: a split entry beside it");
         at(99);
         check(has({1, 2}) && has({3, 4}), "99 s: both kept");
         SavedConversation back;
@@ -734,7 +719,7 @@ int main() {
         at(250);
         check(start(100) && adopted == 0 && sp.expired_at_start() == 1 && files() == 1, "restart at 250: removed before adoption");
         check(sp.bytes() == 0 && bytes > 0, "its budget went with it");
-        check(sp.put(one({5}, 3), id, err), "a new snapshot is written");
+        check(sp.put(conv({5}, 3, 1 << 16), id, err), "a new snapshot is written");
         at(250 - 3600);
         check(has({5}) && sp.expire() == 0, "a clock that went back an hour: kept, its TTL starts over");
         at(250 - 3600 + 99);

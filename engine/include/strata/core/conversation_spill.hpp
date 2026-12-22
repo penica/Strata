@@ -1099,7 +1099,8 @@ private:
         }
         return true;
     }
-    /// Own, idle, past the TTL.  A clock that went back (a stamp in the future) restarts the entry's TTL instead.
+    /// Own, idle, past the TTL.  A stamp more than 5 minutes in the future (the clock was set back; small skew between a
+    /// file system's and this clock is tolerated) restarts the entry's TTL instead of expiring it at once or never.
     bool overdue(Entry& e, std::filesystem::file_time_type now) const {
         if (!ttl_s_ || e.peer || e.reading) return false;
         if (e.fresh == std::filesystem::file_time_type{} || e.fresh > now + std::chrono::minutes(5)) { e.fresh = now; return false; }
