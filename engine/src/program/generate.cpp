@@ -4122,6 +4122,12 @@ void note_quit() {
 // check is between blocks: a write blocked in one I/O call, or a slow exit, can still meet the kill.
 constexpr double kStopWriteS = 12.0;
 constexpr double kStopEndS = 14.0;   // (the exit after the stop's last line took 2.8-3.5 s in R5/R6 on a 2x RTX 3060 test machine: 6 s left)
+// kStopEndS has passed since QUIT: a write still running is cancelled, and the stop starts no other
+bool past_stop_end() {
+    const int64_t q = g_quit_at.load(std::memory_order_relaxed);
+    return q && std::chrono::steady_clock::now() - std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(q)) >
+                    std::chrono::duration<double>(kStopEndS);
+}
 
 // STRATA_PEER_AUTONOMOUS runs a window with no host in it (include/strata/core/peer_autonomous_policy.hpp says when that is right):
 // no STRATA_ADAPT_OVERLAP=1 (the window would not wait for the adaptive copies; FORCE does not override), a main card of sm_120
@@ -18604,11 +18610,7 @@ int main(int argc, char** argv) {
                 wo.min_free_bytes = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
                 // after QUIT a write ends by kStopEndS, still running or not: then the engine normally exits before the
                 // server's kill (ENGINE_QUIT_WAIT_S, 20 s), and the cut write leaves no files (its previous version stays)
-                wo.cancel = [] {
-                    const int64_t q = g_quit_at.load(std::memory_order_relaxed);
-                    return q && std::chrono::steady_clock::now() - std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(q)) >
-                                    std::chrono::duration<double>(kStopEndS);
-                };
+                wo.cancel = [] { return past_stop_end(); };
                 // after QUIT, a write that would first evict other entries and needs longer than is left before the cancel
                 // (at the speed writes went so far) is not started: a cancelled write would have evicted them for nothing
                 if (const int64_t q = g_quit_at.load(); q && spill.needs_room((uint64_t) img.bytes())) {
@@ -18728,9 +18730,10 @@ int main(int argc, char** argv) {
         }
         // --conversation-spill-persist: write the parked conversations the SSD tier lacks
         // between requests (--conversation-spill-idle-s) and at a graceful stop, so a restart finds them (an eviction alone missed
-        // every conversation still parked in RAM).  One per call
-        // (`why`: idle, stop); false: none left.  Runs on this thread only, between requests.
+        // every conversation still parked in RAM).  One write per call, written or failed
+        // (`why`: idle, stop); false: none left to try.  Runs on this thread only, between requests.
         std::function<bool(const char*)> spill_persist_one;
+        size_t spill_persisted = 0;   // the conversations it wrote
         // --conversation-spill-persist: a snapshot the RAM tier cannot take (larger than its budget, or physical RAM short) is written here at once
         // instead of being dropped; true when it is on the SSD tier
         std::function<bool(const strata::core::SavedConversation&, bool)> spill_direct;   // (true: an idle or stop write)
@@ -18759,6 +18762,7 @@ int main(int argc, char** argv) {
                     }
                 spill_guard.keep_only(std::move(keys));
                 for (const auto& [img, key] : parked) {
+                    if (past_stop_end()) return false;   // (a cancelled stop write is not followed by the next one)
                     if (!conversations.wants((int64_t) img->live.ids.size())) continue;
                     if (spill_skip(key)) continue;   // on the SSD tier, pushed out, refused, or short of space this period
                     if (!spill_ready(*img, why, true)) { spill_guard.refused(key, false); continue; }
@@ -18771,9 +18775,11 @@ int main(int argc, char** argv) {
                     const uint64_t serial = spill_write(*img, why, &kind);
                     if (serial != 0) {
                         spill_guard.written(key, serial);
+                        ++spill_persisted;
                         return true;
                     }
                     spill_guard.refused(key, kind == strata::core::SessionError::storage || kind == strata::core::SessionError::io);
+                    return true;   // (one write per call, failed or not: the caller checks its deadline before the next)
                 }
                 return false;
             };
@@ -36297,7 +36303,8 @@ int main(int argc, char** argv) {
         save_profile("exit");   // #477: QUIT, or the server closed stdin
         // --conversation-spill-persist: a graceful stop writes what the SSD tier lacks - the evictions still queued, the live
         // conversation, then the parked ones - so a restart finds them.  Bounded: the server waits ENGINE_QUIT_WAIT_S (20 s)
-        // for the engine to end, counted from QUIT; so is this window.  An idle write that was running when QUIT came
+        // for the engine to end, counted from QUIT; so is this window (from a QUIT that found the loop idle or followed STOP:
+        // g_quit_at; from here when the QUIT or EOF waited behind queued work, as before).  An idle write that was running when QUIT came
         // finishes first and uses up part of it; no write starts after kStopWriteS, and one still running at kStopEndS is
         // cancelled (spill_write), so the engine normally ends before that wait does.
         if (spill_persist_one) {
@@ -36308,13 +36315,14 @@ int main(int argc, char** argv) {
             const bool idle_ok = !spill_writer || spill_writer->wait_idle_until(deadline);
             spill_guard.next_period();   // (what an idle period refused for space is tried once more)
             if (idle_ok && spill_live && Clock::now() < deadline) (void) spill_live("stop", deadline);
-            for (size_t b = 0; idle_ok && b < bs.size() && Clock::now() < deadline; ++b) park_slot((int) b, true);
-            size_t n = 0;
-            while (idle_ok && Clock::now() < deadline && spill_persist_one("stop")) ++n;
-            std::fprintf(stderr, "strata serve: conversation cache: %zu parked conversation%s written to the SSD tier at stop in %.1f s"
-                                 " (%.1f s after QUIT)%s\n",
-                         n, n == 1 ? "" : "s", std::chrono::duration<double>(Clock::now() - ts).count(),
-                         std::chrono::duration<double>(Clock::now() - from).count(),
+            for (size_t b = 0; idle_ok && b < bs.size() && Clock::now() < deadline && !past_stop_end(); ++b) park_slot((int) b, true);
+            const size_t n0 = spill_persisted;
+            while (idle_ok && Clock::now() < deadline && spill_persist_one("stop")) {}
+            const size_t n = spill_persisted - n0;
+            char clock[64] = " (no QUIT clock: it waited behind queued input)";
+            if (quit_ns) std::snprintf(clock, sizeof clock, " (%.1f s after QUIT)", std::chrono::duration<double>(Clock::now() - from).count());
+            std::fprintf(stderr, "strata serve: conversation cache: %zu parked conversation%s written to the SSD tier at stop in %.1f s%s%s\n",
+                         n, n == 1 ? "" : "s", std::chrono::duration<double>(Clock::now() - ts).count(), clock,
                          idle_ok ? "" : " (stopped waiting for the background writer)");
         }
 #if defined(STRATA_USE_HIP) && defined(__linux__)

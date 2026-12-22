@@ -69,13 +69,19 @@ Still best effort, by design:
 - Writes happen at idle and at a graceful stop. A layer split does **not** write RAM evictions or snapshots that are too large
   for RAM; those are dropped as before. A crash or kill writes nothing new.
 - The 12 s stop window bounds when writes *start*. Long histories on a slow disk will not all fit; the idle writes are what cover
-  them, so give the engine idle time before a planned stop. Both stop limits count from QUIT: writes start only within the
+  them, so give the engine idle time before a planned stop. Both stop limits count from a QUIT that ends the serve at once -
+  one that finds the engine idle (or in an idle write), or the server's own STOP, QUIT: writes start only within the
   first 12 s (an idle write that was running when QUIT came finishes first and uses up part of them), and a write still running
   at 14 s - that idle write, or the last stop write - is cancelled: nothing of it is published, its previous version (if any)
   stays, and it removes its own temporary file, so the engine normally exits before the server's 20 s wait runs out. A
   cancelled write is lost for this stop, even one that would have finished before 20 s; the log shows it as a failed write
   with `cancelled`. The cancel is checked between blocks: a write blocked on a slow disk, or a slow exit, can still run into
   the 20 s kill, which can leave a temporary file that the next start removes.
+  A QUIT, or the end of input, that waits behind queued requests (input piped from a script) starts no clock: the stop
+  gets its 12 s from when the last request is done, and nothing is cancelled, as before.
+- A split's SSD read that is short of RAM moves out only parked conversations already on the SSD tier; when the oldest is
+  not, the read is refused for RAM (the prompt is read again) and the parked conversations stay for the next idle or stop
+  write. The log line says how many left RAM, were written, were already on the SSD tier and were dropped.
 - A tier too small for a history and its shorter saved version together keeps the shorter one.
 
 ## Enable, verify, disable, roll back
@@ -109,7 +115,7 @@ Verify in the engine log (`strata serve: conversation cache:` lines):
 |---|---|
 | the tier and what the last run left | `SSD tier in <dir>, up to N MiB, kept across restarts: K conversations adopted from the last run, M MiB` (`, D oldest dropped to fit the smaller tier` when the start found less room) |
 | a write | `spilled N tokens to the SSD tier (idle\|stop\|direct\|background writer) in T ms; on SSD K, M MiB` |
-| what the stop wrote | `... (the live conversation, stop) written ...`, `... from slot S written ...`, `P parked conversations written to the SSD tier at stop in T s (U s after QUIT)` |
+| what the stop wrote | `... (the live conversation, stop) written ...`, `... from slot S written ...`, `P parked conversations written to the SSD tier at stop in T s (U s after QUIT)` (`(no QUIT clock: ...)` when the QUIT waited behind queued input) |
 | a refused or failed write | `could not spill N tokens to the SSD tier (why): <reason>` |
 | real reuse after a restart | `read N tokens back from the SSD tier ...`, then `strata serve: prompt L tokens = R reused + X read` with R close to N |
 
