@@ -36222,7 +36222,8 @@ int main(int argc, char** argv) {
         // --conversation-spill-persist: a graceful stop writes what the SSD tier lacks - the evictions still queued, the live
         // conversation, then the parked ones - so a restart finds them.  Bounded: the server waits ENGINE_QUIT_WAIT_S (20 s)
         // for the engine to end, counted from QUIT; so is this window.  An idle write that was running when QUIT came
-        // finishes first and uses up part of it: no write starts once the window has passed (it would be cut off).
+        // finishes first and uses up part of it; no write starts after kStopWriteS, and one still running at kStopEndS is
+        // cancelled (spill_write), so the engine ends before that wait does.
         if (spill_persist_one) {
             const auto ts = Clock::now();
             const int64_t quit_ns = g_quit_at.load();
