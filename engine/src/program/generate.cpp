@@ -18509,15 +18509,13 @@ int main(int argc, char** argv) {
                 } catch (...) {}
             }
             const uint64_t kMinCap = uint64_t(64) << 20;
-            if (disk_ok && cap < kMinCap && !persist_id) { why = "the disk is full"; cap = 0; }
-            if (disk_ok && !stages.empty() && !persist_id) { why = "a layer split needs the model's fingerprint"; cap = 0; }
+            if (disk_ok && !stages.empty() && !persist_id) { why = "a layer split needs the model's fingerprint"; disk_ok = false; }
             // a persistent tier is opened even on a disk that looks full: its own saved entries count as free space (size_cap)
-            const bool open_it = disk_ok && (cap >= kMinCap || persist_id) && (stages.empty() || persist_id);
-            if (open_it && !spill.open(root, cap, why, &cleaned, persist_id ? &*persist_id : nullptr, &adopted, {},
-                                       [&](uint64_t own) { return size_cap(avail + own); })) cap = 0;
-            else if (open_it) cap = spill.cap();
-            else cap = 0;
-            if (open_it && cap < kMinCap) {   // (nothing of its own to keep, and no room for more)
+            if (disk_ok && cap < kMinCap && !persist_id) { why = "the disk is full"; disk_ok = false; }
+            if (!disk_ok) cap = 0;
+            else if (!spill.open(root, cap, why, &cleaned, persist_id ? &*persist_id : nullptr, &adopted, {},
+                                 [&](uint64_t own) { return size_cap(avail + own); })) cap = 0;
+            else if ((cap = spill.cap()) < kMinCap) {   // (nothing of its own to keep, and no room for more)
                 spill.close();   // (releases the folder: its lock and, for a per-process one, its files)
                 why = "the disk is full";
                 cap = 0;
@@ -18578,7 +18576,7 @@ int main(int argc, char** argv) {
                 std::string e;
                 uint64_t serial = 0;
                 const auto t0 = Clock::now();
-                // --session-min-free-mib holds for every write, not only for the cap sized at startup (#10706)
+                // --session-min-free-mib holds for every write, not only for the cap sized at startup
                 strata::core::SessionWriteOptions wo;
                 wo.min_free_bytes = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
                 const bool ok = spill_id && spill.put(img, *spill_id, e, &serial, wo, kind);
@@ -18694,14 +18692,17 @@ int main(int argc, char** argv) {
                 return serial != 0;
             };
             spill_persist_one = [&](const char* why) -> bool {
-                std::vector<uint64_t> keys{spill_live_key};   // (what the guard keeps: these states only)
+                // each parked conversation's state, hashed once (it reads every token); the guard keeps these and the live one
+                std::vector<std::pair<const strata::core::SavedConversation*, uint64_t>> parked;
+                std::vector<uint64_t> keys{spill_live_key};
                 for (size_t i = 0; i < conversations.size(); ++i)
-                    if (const auto* img = conversations.find(conversations.serial_at(i))) keys.push_back(spill_key(*img));
-                spill_guard.keep_only(keys);
-                for (size_t i = 0; i < conversations.size(); ++i) {
-                    const strata::core::SavedConversation* img = conversations.find(conversations.serial_at(i));
-                    if (img == nullptr || !conversations.wants((int64_t) img->live.ids.size())) continue;
-                    const uint64_t key = spill_key(*img);
+                    if (const auto* img = conversations.find(conversations.serial_at(i))) {
+                        parked.emplace_back(img, spill_key(*img));
+                        keys.push_back(parked.back().second);
+                    }
+                spill_guard.keep_only(std::move(keys));
+                for (const auto& [img, key] : parked) {
+                    if (!conversations.wants((int64_t) img->live.ids.size())) continue;
                     if (spill_skip(key)) continue;   // on the SSD tier, pushed out, refused, or short of space this period
                     if (!spill_ready(*img, why, true)) { spill_guard.refused(key, false); continue; }
                     if (!spill_join(*img)) {

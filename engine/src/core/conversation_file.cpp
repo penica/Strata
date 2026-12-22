@@ -1199,9 +1199,9 @@ bool session_file_size(const SavedConversation& image, uint64_t& bytes, std::str
 bool session_space_ok(const std::string& path, uint64_t need, const SessionWriteOptions& opt, std::string& error,
                       SessionError* kind) {
     if (!opt.min_free_bytes) return true;
-    if (kind) *kind = SessionError::io;
     uint64_t avail = 0;
-    if (!(opt.free_space ? opt.free_space(path, avail) : free_space(path, avail))) {
+    if (!(opt.free_space ? opt.free_space(path, avail) : free_space(path, avail))) {   // (`kind` is set on failure only)
+        if (kind) *kind = SessionError::io;
         error = "session file: cannot read the free disk space for " + path;
         return false;
     }

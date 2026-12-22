@@ -390,8 +390,8 @@ public:
     std::filesystem::path dir() const { std::lock_guard<std::mutex> lk(mu_); return ns_.dir(); }
 
     /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
-    /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
-    /// lock, under a budget reserved for it.
+    /// than the whole tier, the disk floor (`options.min_free_bytes`) refuses it, or the write failed; nothing of this call is
+    /// then left on the disk.  The file is written outside the lock, under a budget reserved for it.
     /// `*kind` (when given): SessionError::storage when it was refused or failed for disk space (the floor, or the disk full),
     /// so the caller may try again once space returns; none otherwise.
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
@@ -409,30 +409,11 @@ public:
         const bool keep = persistent();   // a persistent tier charges the index and keeps the prefix until this is published
         const uint64_t index = keep ? encode_index(e, id).size() : 0;   // (its size does not depend on the values)
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20) + index;   // payload, tables, index
-        uint64_t serial = 0, others = 0, credit = 0;
+        uint64_t serial = 0, others = 0;
         std::filesystem::path f;
-        auto admissible = [&] {   // (under the lock) checked again after the disk query, which runs without it
-            if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
-            if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
-            return !keep || room_beside_prefix_locked(image, need, error);
-        };
+        if (!reserve_for(image, need, keep, options, error, why, others)) return false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (!admissible()) return false;
-            others = budget_.reserved;
-            credit = eviction_credit_locked(image, need, keep);
-            f = ns_.dir();
-        }
-        // before any eviction: the space it would free for the cap counts; the real space is checked again per file after it
-        if (!space_ok(f, need, others, credit, options, error)) { why = SessionError::storage; return false; }
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (!admissible()) return false;
-            while (!budget_.reserve(need)) {
-                const size_t victim = victim_locked(image, keep);
-                if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
-                drop_locked(victim);
-            }
             serial = next_serial_++;
             f = ns_.file_for(serial);
         }
@@ -446,10 +427,6 @@ public:
             if (!ok && st.error == SessionError::storage) why = SessionError::storage;
         } catch (...) {
             error = "the entry could not be written";
-        }
-        if (!ok) {
-            std::error_code ec;
-            std::filesystem::remove(f, ec);
         }
         e.serial = serial; e.file = f; e.bytes = written;
         if (ok && keep && !meta_write(f, e, id, options, error, &why)) {   // outside the lock, like the session file
@@ -971,7 +948,8 @@ private:
             ++fitted_;
         }
     }
-    // A split entry uses the same session format once per stage. The SPM3 index is the commit point.
+    // Every file of an entry, its index first: a split group is published by its SPM3 index, so without it the stage files
+    // are leftovers that the next start removes.
     static void remove_files(const Entry& e) {
         std::error_code ec;
         std::filesystem::remove(meta_path(e.file), ec);
@@ -1013,30 +991,8 @@ private:
         e.index_bytes = index.size();
         if (index.size() > kMaxIndex || e.bytes > UINT64_MAX - e.index_bytes) { error = "spill entry too large"; return false; }
         const auto need = e.charge();
-        uint64_t others = 0, credit = 0;
-        // Keep the last complete prefix until the replacement and its index are both published.
-        auto admissible = [&] {
-            if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
-            if (room_beside_prefix_locked(image, need, error)) return true;
-            error = "no room for a complete split entry";
-            return false;
-        };
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (!admissible()) return false;
-            others = budget_.reserved;
-            credit = eviction_credit_locked(image, need, true);
-        }
-        if (!space_ok(e.file.parent_path(), need, others, credit, options, error)) { why = SessionError::storage; return false; }
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (!admissible()) return false;
-            while (!budget_.reserve(need)) {
-                const size_t victim = victim_locked(image, true);
-                if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
-                drop_locked(victim);
-            }
-        }
+        uint64_t others = 0;
+        if (!reserve_for(image, need, true, options, error, why, others)) return false;   // (its serial stays unused)
         bool ok = true;
         uint64_t left = e.bytes;   // the stage files not written yet
         try {
@@ -1072,6 +1028,38 @@ private:
         return false;
     }
     static uint64_t sat(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+    /// The tier is on and `need` fits beside what must stay: a persistent tier (`keep`) keeps every saved prefix of `image`
+    /// until the new entry is published.
+    bool admissible_locked(const SavedConversation& image, uint64_t need, bool keep, std::string& error) const {
+        if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
+        if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
+        return !keep || room_beside_prefix_locked(image, need, error);
+    }
+    /// Reserves `need` for a write of `image`, evicting for it under the cap; `others`: the writes in flight beside it.
+    /// The order matters.  Under the lock: admissible, and what eviction would free (the credit).  Without it: the disk query,
+    /// which may block.  Under the lock again: admissible once more, and only then eviction - nothing is evicted for a write the
+    /// disk cannot take.  The credit lowers only this first check; every file then checks the real free space.
+    bool reserve_for(const SavedConversation& image, uint64_t need, bool keep, const SessionWriteOptions& options,
+                     std::string& error, SessionError& why, uint64_t& others) {
+        uint64_t credit = 0;
+        std::filesystem::path dir;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!admissible_locked(image, need, keep, error)) return false;
+            others = budget_.reserved;
+            credit = eviction_credit_locked(image, need, keep);
+            dir = ns_.dir();
+        }
+        if (!space_ok(dir, need, others, credit, options, error)) { why = SessionError::storage; return false; }
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!admissible_locked(image, need, keep, error)) return false;
+        while (!budget_.reserve(need)) {
+            const size_t victim = victim_locked(image, keep);
+            if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
+            drop_locked(victim);
+        }
+        return true;
+    }
     /// --session-min-free-mib before a write reserves or evicts: room on the disk for this entry and every write still
     /// in flight, plus the floor.  A preflight, not a reservation: another program can still fill the disk afterwards.
     /// `credit`: what the cap's eviction would free first (eviction_credit_locked), never more than the write needs

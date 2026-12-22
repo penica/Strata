@@ -26,6 +26,23 @@ void check(bool ok, const char* what) {
 }
 constexpr uint64_t GiB = uint64_t(1) << 30;
 void touch(const fs::path& p) { std::ofstream(p) << "x"; }
+// A conversation of `bytes` (capacity = size: an image is charged its capacity), and the same split at layer 20 of 40.
+SavedConversation conv(std::vector<int32_t> ids, uint8_t fill, size_t bytes = size_t(1) << 20) {
+    SavedConversation s;
+    s.live.ids = std::move(ids);
+    s.live.gdn.assign(bytes, fill);
+    s.live.gdn.shrink_to_fit();
+    s.cvec = true;
+    return s;
+}
+SavedConversation split2(std::vector<int32_t> ids, uint8_t fill, size_t bytes = size_t(1) << 16) {
+    SavedConversation s = conv(std::move(ids), fill, bytes), stage = s;
+    s.layer_hi = 20;
+    stage.layer_lo = 20;
+    stage.layer_hi = 40;
+    s.stage_images.push_back(std::move(stage));
+    return s;
+}
 }  // namespace
 
 int main() {
@@ -594,26 +611,11 @@ int main() {
         SessionWriteOptions blind = opt;
         blind.free_space = [](const std::string&, uint64_t&) { return false; };
         check(!session_space_ok("x", 1, blind, err) && err.find("cannot read") != std::string::npos, "a failed query refuses");
-        auto one = [](std::vector<int32_t> ids, uint8_t fill, size_t n = 1 << 20) {
-            SavedConversation s;
-            s.live.ids = ids;
-            s.live.gdn.assign(n, fill);
-            s.cvec = true;
-            return s;
-        };
-        auto two = [&](std::vector<int32_t> ids, uint8_t fill) {
-            SavedConversation s = one(ids, fill, 1 << 16), stage = s;
-            s.layer_hi = 20;
-            stage.layer_lo = 20;
-            stage.layer_hi = 40;
-            s.stage_images.push_back(stage);
-            return s;
-        };
         const SessionFileIdentity id{31, 32};
         ConversationSpill sp;
         check(sp.open(root / "floor", 5 * MiB, err, nullptr, &id) && sp.persistent(), "floor: a persistent tier of 5 MiB");
         avail = UINT64_MAX / 4;
-        check(sp.put(one({1, 2}, 1), id, err, nullptr, opt) && sp.put(two({5, 6}, 2), id, err, nullptr, opt), "floor: room: written");
+        check(sp.put(conv({1, 2}, 1), id, err, nullptr, opt) && sp.put(split2({5, 6}, 2), id, err, nullptr, opt), "floor: room: written");
         const auto folder = sp.dir();
         auto state = [&] {
             std::vector<std::string> names;
@@ -633,26 +635,26 @@ int main() {
                  {3, 1 << 20, "space fell before its index: refused, its file removed"}}) {
             queries = 0;
             fail_at = at;
-            check(!sp.put(one({9, 9, 9}, 3, n), id, err, nullptr, opt) && state() == before && intact(), what);
+            check(!sp.put(conv({9, 9, 9}, 3, n), id, err, nullptr, opt) && state() == before && intact(), what);
         }
         for (const auto& [at, what] : std::vector<std::pair<int, const char*>>{
                  {1, "split: space fell after startup: refused, nothing evicted"}, {2, "split: before stage 0: nothing left"},
                  {3, "split: before stage 1: stage 0 removed, nothing published"}, {4, "split: before the index: nothing published"}}) {
             queries = 0;
             fail_at = at;
-            check(!sp.put(two({5, 6, 7}, 4), id, err, nullptr, opt) && state() == before && intact(), what);
+            check(!sp.put(split2({5, 6, 7}, 4), id, err, nullptr, opt) && state() == before && intact(), what);
         }
         fail_at = 0;
-        check(!sp.put(one({1, 2}, 1), id, err, nullptr, blind) && state() == before && intact(), "a failed space query: refused, intact");
+        check(!sp.put(conv({1, 2}, 1), id, err, nullptr, blind) && state() == before && intact(), "a failed space query: refused, intact");
         SessionWriteOptions full = opt;
         full.fault = [](const char* step) { return std::string(step) == "file_flush" ? ENOSPC : 0; };   // (the flush: small files never fill a block)
-        check(!sp.put(one({1, 2, 3}, 5), id, err, nullptr, full) && state() == before && intact(), "ENOSPC: refused, nothing left");
-        check(sp.put(two({5, 6, 7}, 4), id, err, nullptr, opt) && sp.size() == 2 && sp.best(std::vector<int32_t>{5, 6, 7, 0}, {}, true).tokens == 3,
+        check(!sp.put(conv({1, 2, 3}, 5), id, err, nullptr, full) && state() == before && intact(), "ENOSPC: refused, nothing left");
+        check(sp.put(split2({5, 6, 7}, 4), id, err, nullptr, opt) && sp.size() == 2 && sp.best(std::vector<int32_t>{5, 6, 7, 0}, {}, true).tokens == 3,
               "split: space came back: the retry replaces its prefix");
         // a longer single-stage snapshot that cannot fit beside its prefix: skipped, the prefix is kept
-        check(!sp.put(one({1, 2, 3}, 6, 3 << 20), id, err, nullptr, opt) && err.find("prefix is kept") != std::string::npos &&
+        check(!sp.put(conv({1, 2, 3}, 6, 3 << 20), id, err, nullptr, opt) && err.find("prefix is kept") != std::string::npos &&
               sp.best(std::vector<int32_t>{1, 2, 3, 0}, {}, true).tokens == 2, "tight cap: the prior snapshot stays");
-        check(sp.put(one({1, 2, 3}, 6), id, err, nullptr, opt) && sp.best(std::vector<int32_t>{1, 2, 3, 0}, {}, true).tokens == 3,
+        check(sp.put(conv({1, 2, 3}, 6), id, err, nullptr, opt) && sp.best(std::vector<int32_t>{1, 2, 3, 0}, {}, true).tokens == 3,
               "a retry that fits replaces the prefix once published");
         // writes in flight count: a second write during the first sees the first's reservation
         bool nested = false;
@@ -664,11 +666,11 @@ int main() {
                 nested = true;
                 SessionWriteOptions inner = opt;
                 inner.free_space = [&](const std::string&, uint64_t& o) { o = floor + 2 * MiB + MiB / 2; return true; };
-                check(!sp.put(one({40}, 7, 1 << 10), id, err, nullptr, inner), "a write in flight takes its share of the free space");
+                check(!sp.put(conv({40}, 7, 1 << 10), id, err, nullptr, inner), "a write in flight takes its share of the free space");
             }
             return true;
         };
-        check(sp.put(one({41, 42}, 8), id, err, nullptr, outer) && nested, "the first write completes");
+        check(sp.put(conv({41, 42}, 8), id, err, nullptr, outer) && nested, "the first write completes");
         sp.close();
         size_t adopted = 0;
         check(sp.open(root / "floor", 5 * MiB, err, nullptr, &id, &adopted) && adopted == sp.size() && sp.bytes() <= 5 * MiB,
@@ -684,13 +686,7 @@ int main() {
         check(sp.open(root / "guard", (uint64_t(17) << 20) / 2, err, nullptr, &id, &adopted),
               "guard: persistent tier opened");
         std::vector<SavedConversation> ram;
-        for (int c = 0; c < 12; ++c) {
-            SavedConversation s;
-            s.live.ids = {1000 + c, 7};
-            s.live.gdn.assign(1 << 20, (uint8_t) c);
-            s.cvec = true;
-            ram.push_back(s);
-        }
+        for (int c = 0; c < 12; ++c) ram.push_back(conv({1000 + c, 7}, (uint8_t) c));
         auto key = [](const SavedConversation& s) { return (uint64_t) s.live.ids[0] * 1000003ull + s.live.ids.size(); };
         SpillWriteGuard g;
         const auto on_tier = [&](uint64_t serial) { return sp.find(serial).has_value(); };
@@ -735,6 +731,17 @@ int main() {
         SessionError kind = SessionError::none;
         uint64_t serial = 0;
         check(!sp.put(ram[5], id, err, &serial, wo, &kind) && kind == SessionError::storage, "the refusal says: disk space");
+        {
+            SessionWriteOptions some;   // a floor, and plenty of room
+            some.min_free_bytes = 1;
+            some.free_space = [](const std::string&, uint64_t& out) { out = uint64_t(1) << 40; return true; };
+            SessionError k = SessionError::memory;   // (any value: a successful write sets none)
+            check(sp.put(conv({9000}, 3), id, err, &serial, some, &k) && k == SessionError::none,
+                  "a write that succeeds reports none (its index check included)");
+            std::string w;
+            k = SessionError::memory;
+            check(session_space_ok("x", 1, some, w, &k) && k == SessionError::memory, "a passing space check leaves the kind alone");
+        }
         avail = UINT64_MAX / 2;
         check(!persist_one(), "same period: not tried again");
         check(idle_period() == 1 && writes[5] == 2, "next period, with space back: written");
@@ -744,9 +751,7 @@ int main() {
         check(idle_period() == 0 && !sp.put(ram[6], id, err, &serial, wo, &kind) && kind == SessionError::none,
               "larger than the tier: refused, not for space");
         check(idle_period() == 0 && idle_period() == 0, "...and not retried in that state");
-        ram[6].live.gdn.assign(1 << 20, 1);
-        ram[6].live.gdn.shrink_to_fit();   // (the image is charged its capacity)
-        ram[6].live.ids.push_back(10);
+        ram[6] = conv({1006, 7, 9, 10}, 1);   // its next state, back to 1 MiB
         check(idle_period() == 1, "its next state is written");
         // a temporary tier: an entry gone from it may be written again (it was read back into RAM)
         SpillWriteGuard t;
@@ -764,14 +769,6 @@ int main() {
         std::string err;
         size_t adopted = 0;
         const uint64_t M = uint64_t(1) << 20, floor = 64 * M, disk = floor + 6 * M;   // 6 MiB above the floor in all
-        auto img = [](std::vector<int32_t> ids, uint8_t fill) {
-            SavedConversation s;
-            s.live.ids = ids;
-            s.live.gdn.assign(1 << 20, fill);
-            s.live.gdn.shrink_to_fit();
-            s.cvec = true;
-            return s;
-        };
         const fs::path own = root / "full" / spill_detail::persist_name(id.model);   // (not sp.dir(): the sizer runs under the tier's lock)
         auto folder = [&](const ConversationSpill&) {   // what the tier's files take on the simulated disk
             uint64_t n = 0;
@@ -804,7 +801,7 @@ int main() {
         check(start() && sp.cap() == 6 * M, "an empty folder: cap = free - floor");
         uint64_t serial = 0;
         SessionError kind = SessionError::none;
-        for (int c = 0; c < 4; ++c) check(sp.put(img({300 + c}, (uint8_t) c), id, err, &serial, wo, &kind), "filled while there is room");
+        for (int c = 0; c < 4; ++c) check(sp.put(conv({300 + c}, (uint8_t) c), id, err, &serial, wo, &kind), "filled while there is room");
         const size_t kept = sp.size();
         const uint64_t charged = sp.bytes();
         check(kept >= 2 && disk - folder(sp) < floor + 2 * M, "the disk is now near its floor");
@@ -819,14 +816,12 @@ int main() {
         check(start(), "restart with the space back");
         // eviction credit: once the tier fills the disk to its floor, each next write fits only by evicting for it
         bool all = true;
-        for (int c = 0; c < 6; ++c) all = sp.put(img({400 + c}, (uint8_t) c), id, err, &serial, wo, &kind) && all;
+        for (int c = 0; c < 6; ++c) all = sp.put(conv({400 + c}, (uint8_t) c), id, err, &serial, wo, &kind) && all;
         check(all && disk - folder(sp) < floor + 2 * M, "a tier full at the floor still takes new writes (the cap evicts for them)");
         check(sp.size() <= 5 && disk - folder(sp) >= floor, "...the floor holds and the tier does not grow past the disk");
         check(sp.best(std::vector<int32_t>{405, 0}, {}, true).tokens > 0, "the newest is on the tier");
         // never the saved prefix: a longer snapshot that fits only by removing its own prefix is refused, the prefix kept
-        auto longer = img({405, 1}, 9);
-        longer.live.gdn.assign(7 << 19, 9);   // 3.5 MiB: fits the cap beside its prefix, not what eviction can free
-        longer.live.gdn.shrink_to_fit();
+        const auto longer = conv({405, 1}, 9, 7 << 19);   // 3.5 MiB: fits the cap beside its prefix, not what eviction frees
         pressure = disk - floor - folder(sp);   // no room left: only eviction could make some
         const size_t n_before = sp.size();
         check(!sp.put(longer, id, err, &serial, wo, &kind) && kind == SessionError::storage && sp.size() == n_before,
@@ -842,7 +837,7 @@ int main() {
             return ok;
         };
         const uint64_t used_before = sp.bytes();
-        check(!sp.put(img({500}, 5), id, err, &serial, wo, &kind) && kind == SessionError::storage,
+        check(!sp.put(conv({500}, 5), id, err, &serial, wo, &kind) && kind == SessionError::storage,
               "space gone after eviction: refused for space");
         check(sp.bytes() <= used_before && sp.bytes() == charge_sum(sp), "the budget matches what is on the tier");
         wo.free_space = real;
