@@ -171,10 +171,11 @@ published. Budget at least one largest history on top of what you want kept.
   next start the cap is smaller and the oldest entries are dropped to fit (counted in the start line). The tier's own saved
   entries count as room it already has, so a tier that filled the disk to the floor keeps its size across a restart.
 - **Too little room for any tier.** When the final cap would be under 64 MiB (an explicit small `--conversation-spill-mib`, or
-  a disk that other programs filled), the tier stays off for that run and **deletes nothing**: its saved conversations stay in
-  `fp-<fingerprint>/` and a later start with more room adopts them. (With an [age limit](#age-limit-opt-in), entries past it are
-  still removed at that start, as at every start.) `--conversation-spill-mib 0` turns the tier off without
-  opening the folder.
+  a disk that other programs filled), the tier stays off for that run and **evicts none of its saved conversations**: they
+  stay in `fp-<fingerprint>/` and a later start with more room adopts them. The cap is only known once the folder is read,
+  so that start still does the cleanup every start does first: leftovers of interrupted writes, the folders of other models,
+  and entries this model's current layout or settings cannot use are removed (with an [age limit](#age-limit-opt-in), so are
+  entries past it). `--conversation-spill-mib 0` turns the tier off without opening the folder.
 - **Dedicated volume.** Set `--conversation-spill-mib` to the volume's size minus a small floor (for example 1024), so the cap
   and not the floor decides.
 - **RAM larger than the SSD budget.** Fine: at most the cap is written; the oldest entries make room.

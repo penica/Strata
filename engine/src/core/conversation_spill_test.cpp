@@ -1003,6 +1003,63 @@ int main() {
         check(cancelled > 4 && completed == 2 * 40 - cancelled && completed > 0, "cancel: every stopping point tried, then completion");
         fs::remove_all(cdir, ec);
     }
+    {   // IR1: what a caller asks before a write (refuses_longer before a capture, needs_room before a stop write), the kind of
+        // a failed write, and a future index stamp at adoption
+        const SessionFileIdentity id{71, 72};
+        std::string err;
+        size_t adopted = 0;
+        ConversationSpill sp;
+        auto refuses = [&](std::vector<int32_t> ids) {
+#ifdef STRATA_WITH_LOOP
+            return sp.refuses_longer(ids, {}, true, 0, {});
+#else
+            return sp.refuses_longer(ids, {}, true, {});
+#endif
+        };
+        // 3.9 MiB: a 2 MiB entry fits (with its 1 MiB of tables), but not a longer one of it beside it
+        check(sp.open(root / "ir1", (uint64_t(39) << 20) / 10, err, nullptr, &id, &adopted) && sp.put(conv({80, 1}, 1, 2 << 20), id, err),
+              "ir1: a 2 MiB prefix saved");
+        check(refuses({80, 1, 2}), "ir1: a longer one cannot fit beside it: known before it is captured");
+        check(!sp.put(conv({80, 1, 2}, 2, 2 << 20), id, err) && sp.size() == 1 && err.find("beside its saved prefix") != std::string::npos,
+              "ir1:  ... and put refuses it, keeping the prefix (the tier's rule)");
+        check(!refuses({81, 1, 2}) && !refuses({80}), "ir1: another conversation, or a shorter state: not refused in advance");
+        check(sp.needs_room(2 << 20) && !sp.needs_room(1 << 10), "ir1: needs_room: what would evict first, what would not");
+        sp.close();
+        check(sp.open(root / "ir1b", 64 << 20, err, nullptr, &id, &adopted) && sp.put(conv({80, 1}, 1, 2 << 20), id, err) &&
+              !refuses({80, 1, 2}) && sp.put(conv({80, 1, 2}, 2, 2 << 20), id, err) && sp.size() == 1,
+              "ir1: room for both: not refused in advance, and the longer one replaces its prefix");
+        check(!sp.needs_room(2 << 20), "ir1: a roomy tier: no eviction needed");
+        SessionWriteOptions stop;
+        stop.cancel = [] { return true; };
+        SessionError kind = SessionError::none;
+        check(!sp.put(conv({82, 1}, 3, 1 << 20), id, err, nullptr, stop, &kind) && kind == SessionError::io,
+              "ir1: a cancelled (failed file operation) write reports io: tried again later, not refused for good");
+        SpillWriteGuard g;
+        g.refused(1, true);
+        g.refused(2, false);
+        const auto none = [](uint64_t) { return false; };
+        check(g.skip(1, none, true) && g.skip(2, none, true), "ir1: guard: both skipped in this period");
+        g.next_period();
+        check(!g.skip(1, none, true) && g.skip(2, none, true), "ir1: guard: next period the retryable one again, the refused one not");
+        sp.close();
+        // an index stamped an hour ahead (a clock set back): its age starts at the first start, and stays started
+        using ft = fs::file_time_type;
+        const ft t0 = ft::clock::now();
+        ft now = t0;
+        auto clock = [&] { return now; };
+        fs::path meta;
+        for (const auto& d : fs::directory_iterator(root / "ir1b" / spill_detail::persist_name(id.model)))
+            if (d.path().extension() == ".meta") meta = d.path();
+        fs::last_write_time(meta, t0 + std::chrono::hours(1), ec);
+        sp.set_ttl(100, clock);
+        check(!meta.empty() && sp.open(root / "ir1b", 64 << 20, err, nullptr, &id, &adopted) && adopted == 1 &&
+              fs::last_write_time(meta, ec) <= t0 + std::chrono::seconds(1), "ir1: a future stamp is restarted at adoption, on the disk too");
+        sp.close();
+        now = t0 + std::chrono::seconds(101);
+        check(sp.open(root / "ir1b", 64 << 20, err, nullptr, &id, &adopted) && adopted == 0 && sp.expired_at_start() == 1,
+              "ir1:  ... so a start past the TTL from then expires it (not restarted again)");
+        sp.close();
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

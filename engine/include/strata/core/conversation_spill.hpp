@@ -412,6 +412,36 @@ public:
     SpillBudget budget() const { std::lock_guard<std::mutex> lk(mu_); return budget_; }
     Entry entry(size_t i) const { std::lock_guard<std::mutex> lk(mu_); return entries_.at(i); }
     /// the entry `serial` (a copy), if it is still listed
+    /// A persistent tier keeps a saved prefix until a longer snapshot is published, and refuses the longer one when both
+    /// cannot fit (room_beside_prefix_locked).  True when that refusal is certain before the snapshot exists - the longer one
+    /// is at least as large as a saved prefix of it - so a caller need not capture it first.
+    bool refuses_longer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
+#ifdef STRATA_WITH_LOOP
+                        uint64_t loop_key,
+#endif
+                        const std::vector<ConversationCheckpoint>& checks) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!enabled_locked() || !ns_.persistent()) return false;
+        uint64_t held = budget_.reserved, largest = 0;
+        for (const auto& old : entries_)
+#ifdef STRATA_WITH_LOOP
+            if (!old.peer && old.live.ids.size() <= ids.size() && superseded_by(old, ids, imgs, cvec, loop_key, checks)) {
+#else
+            if (!old.peer && old.live.ids.size() <= ids.size() && superseded_by(old, ids, imgs, cvec, checks)) {
+#endif
+                held = sat(held, old.charge());
+                largest = std::max(largest, old.charge());
+            }
+        return largest > 0 && (held > budget_.cap || largest > budget_.cap - held);
+    }
+    /// A write of an image of `bytes` would evict other entries first (the cap is full): a caller short of time skips it
+    /// rather than evict for a write that may not finish
+    bool needs_room(uint64_t bytes) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!enabled_locked()) return false;
+        const uint64_t need = sat(bytes, uint64_t(1) << 20);
+        return need > budget_.cap || budget_.used + budget_.reserved > budget_.cap - need;
+    }
     std::optional<Entry> find(uint64_t serial) const {
         std::lock_guard<std::mutex> lk(mu_);
         const size_t i = index_locked(serial);
@@ -423,7 +453,7 @@ public:
     /// than the whole tier, the disk floor (`options.min_free_bytes`) refuses it, or the write failed; nothing of this call is
     /// then left on the disk.  The file is written outside the lock, under a budget reserved for it.
     /// `*kind` (when given): SessionError::storage when it was refused or failed for disk space (the floor, or the disk full),
-    /// so the caller may try again once space returns; none otherwise.
+    /// io when a file operation failed (or the write was cancelled) - both may succeed when tried again later; none otherwise.
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
              uint64_t* serial_out = nullptr, const SessionWriteOptions& options = {}, SessionError* kind = nullptr) {
         SessionError none = SessionError::none, &why = kind ? *kind : none;
@@ -454,7 +484,7 @@ public:
         SessionStatus st;
         try {
             ok = session_file_write(f.string(), image, id, written, error, o, &st);
-            if (!ok && st.error == SessionError::storage) why = SessionError::storage;
+            if (!ok && (st.error == SessionError::storage || st.error == SessionError::io)) why = st.error;
         } catch (...) {
             error = "the entry could not be written";
         }
@@ -942,6 +972,7 @@ private:
             if (e2) continue;
             f.e.fresh = f.t;
             if (!peer && overdue(f.e, now_())) { ++expired_at_start_; continue; }   // (its files go below, with the leftovers)
+            if (!peer && f.e.fresh != f.t) fs::last_write_time(p, f.e.fresh, e2);   // (a future stamp restarted: once, not per start)
             bool complete = true;
             for (size_t k = 0; k < f.e.parts(); ++k) {
                 const auto path = f.e.part_file(k);
@@ -1043,7 +1074,7 @@ private:
                 size_t written = 0;
                 SessionStatus st;
                 ok = session_file_write(e.part_file(k).string(), part(k), part_id(e, id, k), written, error, o, &st);
-                if (!ok && st.error == SessionError::storage) why = SessionError::storage;
+                if (!ok && (st.error == SessionError::storage || st.error == SessionError::io)) why = st.error;
                 if (ok && written != e.layout[k].bytes) { error = "spill size changed during capture"; ok = false; }
             }
             if (ok) ok = session_index_write(meta_path(e.file).string(), index, error, options, &why);
@@ -1334,8 +1365,9 @@ private:
 };
 
 /// What the idle and stop writers did, by conversation state (`key`: the same tokens, images and adapters):
-/// written (its serial, while the tier holds it), not to be written again in that state (a persistent tier pushed it out,
-/// or it was refused or failed for another reason), or refused for disk space (tried again in the next idle period).
+/// written (its serial, while the tier holds it), not to be written again in that state (it left a persistent tier - pushed
+/// out for room, expired, or did not read back - or the cost rule or the tier refused it), or refused for disk space or
+/// failed in a file operation (tried again in the next idle period).
 /// keep_only() bounds it to the states still parked.  One thread (the serve loop) only.
 class SpillWriteGuard {
 public:
@@ -1356,8 +1388,9 @@ public:
         return it != skip_.end() && (it->second == kForGood || it->second == period_);
     }
     void written(uint64_t key, uint64_t serial) { done_[key] = serial; skip_.erase(key); }
-    /// not written: `for_space` (SessionError::storage) is tried again next period; anything else not in this state
-    void refused(uint64_t key, bool for_space) { skip_[key] = for_space ? period_ : kForGood; }
+    /// not written: `again` (disk space or a failed file operation: SessionError::storage, io) is tried again next period;
+    /// anything else (refused by the cost rule or the tier's own rules) not in this state
+    void refused(uint64_t key, bool again) { skip_[key] = again ? period_ : kForGood; }
     /// a new idle period (a request came in between): refusals for space may be tried again
     void next_period() { if (++period_ == kForGood) period_ = 0; }
     /// forgets every state that is not in `keys` (the parked conversations and the live one)

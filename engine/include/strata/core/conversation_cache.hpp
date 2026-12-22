@@ -633,6 +633,11 @@ public:
         release_free_heap();
         return true;
     }
+    /// The entry the next evict_oldest() takes (nullptr: nothing can go)
+    const SavedConversation* oldest_evictable() const {
+        const size_t i = pick_victim(true);
+        return i == SIZE_MAX ? nullptr : &entries_[i];
+    }
     /// The bytes the next evict_oldest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
     size_t oldest_evictable_bytes() const {
         const size_t i = pick_victim(true);
