@@ -72,8 +72,10 @@ Still best effort, by design:
   them, so give the engine idle time before a planned stop. Both stop limits count from QUIT: writes start only within the
   first 12 s (an idle write that was running when QUIT came finishes first and uses up part of them), and a write still running
   at 14 s - that idle write, or the last stop write - is cancelled: nothing of it is published, its previous version (if any)
-  stays, and the engine exits on its own before the server's 20 s wait runs out. A cancelled write is lost for this stop;
-  the log shows it as a failed write with `cancelled`.
+  stays, and it removes its own temporary file, so the engine normally exits before the server's 20 s wait runs out. A
+  cancelled write is lost for this stop, even one that would have finished before 20 s; the log shows it as a failed write
+  with `cancelled`. The cancel is checked between blocks: a write blocked on a slow disk, or a slow exit, can still run into
+  the 20 s kill, which can leave a temporary file that the next start removes.
 - A tier too small for a history and its shorter saved version together keeps the shorter one.
 
 ## Enable, verify, disable, roll back
