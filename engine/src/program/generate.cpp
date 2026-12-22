@@ -21193,6 +21193,9 @@ int main(int argc, char** argv) {
             std::condition_variable cv;
             std::deque<std::string> lines;
             bool eof = false;
+            // when QUIT (or the end of stdin) was read, steady_clock ns (0: not yet): the stop's write window counts from
+            // it, not from when an idle write in progress lets the loop see the line
+            std::atomic<int64_t> quit_at{0};
         };
         const auto in_shared = std::make_shared<StdinShared>();
         std::atomic<bool>& stop_req = in_shared->stop_req;
@@ -21247,9 +21250,15 @@ int main(int argc, char** argv) {
                     st->stop_req.store(false);
                     g_prompt_stop_req.store(false);
                 }
+                if (l == "QUIT") {
+                    int64_t none = 0;
+                    st->quit_at.compare_exchange_strong(none, std::chrono::steady_clock::now().time_since_epoch().count());
+                }
                 st->lines.push_back(std::move(l));
                 st->cv.notify_one();
             }
+            int64_t none = 0;
+            st->quit_at.compare_exchange_strong(none, std::chrono::steady_clock::now().time_since_epoch().count());
             std::lock_guard<std::mutex> lk(st->mu);
             st->eof = true;
             st->cv.notify_one();
@@ -36200,19 +36209,24 @@ int main(int argc, char** argv) {
         save_profile("exit");   // #477: QUIT, or the server closed stdin
         // --conversation-spill-persist: a graceful stop writes what the SSD tier lacks - the evictions still queued, the live
         // conversation, then the parked ones - so a restart finds them.  Bounded: the server waits ENGINE_QUIT_WAIT_S (20 s)
-        // for the engine to end.
+        // for the engine to end, counted from QUIT; so is this window.  An idle write that was running when QUIT came
+        // finishes first and uses up part of it: no write starts once the window has passed (it would be cut off).
         if (spill_persist_one) {
             constexpr double kStopWriteS = 12.0;
             const auto ts = Clock::now();
-            const auto deadline = ts + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(kStopWriteS));
+            const int64_t quit_ns = in_shared->quit_at.load();
+            const auto from = std::min(ts, quit_ns ? std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(quit_ns)) : ts);
+            const auto deadline = from + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(kStopWriteS));
             const bool idle_ok = !spill_writer || spill_writer->wait_idle_until(deadline);
             spill_guard.next_period();   // (what an idle period refused for space is tried once more)
             if (idle_ok && spill_live && Clock::now() < deadline) (void) spill_live("stop", deadline);
             for (size_t b = 0; idle_ok && b < bs.size() && Clock::now() < deadline; ++b) park_slot((int) b, true);
             size_t n = 0;
             while (idle_ok && Clock::now() < deadline && spill_persist_one("stop")) ++n;
-            std::fprintf(stderr, "strata serve: conversation cache: %zu parked conversation%s written to the SSD tier at stop in %.1f s%s\n",
+            std::fprintf(stderr, "strata serve: conversation cache: %zu parked conversation%s written to the SSD tier at stop in %.1f s"
+                                 " (%.1f s after QUIT)%s\n",
                          n, n == 1 ? "" : "s", std::chrono::duration<double>(Clock::now() - ts).count(),
+                         std::chrono::duration<double>(Clock::now() - from).count(),
                          idle_ok ? "" : " (stopped waiting for the background writer)");
         }
 #if defined(STRATA_USE_HIP) && defined(__linux__)

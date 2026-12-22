@@ -69,8 +69,10 @@ Still best effort, by design:
 - Writes happen at idle and at a graceful stop. A layer split does **not** write RAM evictions or snapshots that are too large
   for RAM; those are dropped as before. A crash or kill writes nothing new.
 - The 12 s stop window bounds when writes *start*. Long histories on a slow disk will not all fit; the idle writes are what cover
-  them, so give the engine idle time before a planned stop. A stop that arrives during a long idle write waits for it, and the
-  server's fixed 20 s QUIT wait can run out first: then the engine is terminated and nothing more is written at that stop.
+  them, so give the engine idle time before a planned stop. A stop that arrives during an idle write waits for it; the 12 s
+  count from QUIT, so a write still running at 12 s is the last one (none starts after it would be cut off). An idle write
+  longer than the server's fixed 20 s QUIT wait is itself cut off: the engine is terminated, that entry is not published
+  (its previous version, if any, stays) and the next start removes its partial files.
 - A tier too small for a history and its shorter saved version together keeps the shorter one.
 
 ## Enable, verify, disable, roll back
@@ -104,7 +106,7 @@ Verify in the engine log (`strata serve: conversation cache:` lines):
 |---|---|
 | the tier and what the last run left | `SSD tier in <dir>, up to N MiB, kept across restarts: K conversations adopted from the last run, M MiB` (`, D oldest dropped to fit the smaller tier` when the start found less room) |
 | a write | `spilled N tokens to the SSD tier (idle\|stop\|direct\|background writer) in T ms; on SSD K, M MiB` |
-| what the stop wrote | `... (the live conversation, stop) written ...`, `... from slot S written ...`, `P parked conversations written to the SSD tier at stop in T s` |
+| what the stop wrote | `... (the live conversation, stop) written ...`, `... from slot S written ...`, `P parked conversations written to the SSD tier at stop in T s (U s after QUIT)` |
 | a refused or failed write | `could not spill N tokens to the SSD tier (why): <reason>` |
 | real reuse after a restart | `read N tokens back from the SSD tier ...`, then `strata serve: prompt L tokens = R reused + X read` with R close to N |
 
