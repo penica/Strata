@@ -71,7 +71,7 @@ Still best effort, by design:
 - The 12 s stop window bounds when writes *start*. Long histories on a slow disk will not all fit; the idle writes are what cover
   them, so give the engine idle time before a planned stop. Both stop limits count from QUIT: writes start only within the
   first 12 s (an idle write that was running when QUIT came finishes first and uses up part of them), and a write still running
-  at 16 s - that idle write, or the last stop write - is cancelled: nothing of it is published, its previous version (if any)
+  at 14 s - that idle write, or the last stop write - is cancelled: nothing of it is published, its previous version (if any)
   stays, and the engine exits on its own before the server's 20 s wait runs out. A cancelled write is lost for this stop;
   the log shows it as a failed write with `cancelled`.
 - A tier too small for a history and its shorter saved version together keeps the shorter one.

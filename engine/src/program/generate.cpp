@@ -4120,7 +4120,7 @@ void note_quit() {
 // one still running at kStopEndS - an idle write that was running when QUIT came, or the last stop write - is cancelled
 // (nothing of it is published), so the engine ends before server.py's ENGINE_QUIT_WAIT_S (20 s) runs out and kills it.
 constexpr double kStopWriteS = 12.0;
-constexpr double kStopEndS = 16.0;   // (an exit takes about 3 s after the stop's last line: R5, on a 2x RTX 3060 test machine)
+constexpr double kStopEndS = 14.0;   // (the exit after the stop's last line took 2.8-3.5 s in R5/R6 on a 2x RTX 3060 test machine: 6 s left)
 
 // STRATA_PEER_AUTONOMOUS runs a window with no host in it (include/strata/core/peer_autonomous_policy.hpp says when that is right):
 // no STRATA_ADAPT_OVERLAP=1 (the window would not wait for the adaptive copies; FORCE does not override), a main card of sm_120
