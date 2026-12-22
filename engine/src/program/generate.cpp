@@ -4118,7 +4118,8 @@ void note_quit() {
 }
 // A graceful stop's SSD-tier writes (--conversation-spill-persist), counted from QUIT: they start within kStopWriteS, and
 // one still running at kStopEndS - an idle write that was running when QUIT came, or the last stop write - is cancelled
-// (nothing of it is published), so the engine ends before server.py's ENGINE_QUIT_WAIT_S (20 s) runs out and kills it.
+// (nothing of it is published), so the engine normally ends before server.py's ENGINE_QUIT_WAIT_S (20 s) runs out.  The
+// check is between blocks: a write blocked in one I/O call, or a slow exit, can still meet the kill.
 constexpr double kStopWriteS = 12.0;
 constexpr double kStopEndS = 14.0;   // (the exit after the stop's last line took 2.8-3.5 s in R5/R6 on a 2x RTX 3060 test machine: 6 s left)
 
@@ -18601,7 +18602,7 @@ int main(int argc, char** argv) {
                 // --session-min-free-mib holds for every write, not only for the cap sized at startup
                 strata::core::SessionWriteOptions wo;
                 wo.min_free_bytes = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
-                // after QUIT a write ends by kStopEndS, still running or not: then the engine exits on its own before the
+                // after QUIT a write ends by kStopEndS, still running or not: then the engine normally exits before the
                 // server's kill (ENGINE_QUIT_WAIT_S, 20 s), and the cut write leaves no files (its previous version stays)
                 wo.cancel = [] {
                     const int64_t q = g_quit_at.load(std::memory_order_relaxed);
@@ -36223,7 +36224,7 @@ int main(int argc, char** argv) {
         // conversation, then the parked ones - so a restart finds them.  Bounded: the server waits ENGINE_QUIT_WAIT_S (20 s)
         // for the engine to end, counted from QUIT; so is this window.  An idle write that was running when QUIT came
         // finishes first and uses up part of it; no write starts after kStopWriteS, and one still running at kStopEndS is
-        // cancelled (spill_write), so the engine ends before that wait does.
+        // cancelled (spill_write), so the engine normally ends before that wait does.
         if (spill_persist_one) {
             const auto ts = Clock::now();
             const int64_t quit_ns = g_quit_at.load();
