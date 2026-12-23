@@ -16,7 +16,25 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <string>
+
+// Out of memory at one exact allocation of this thread: the one after `fail_after` others (-1: off), and with `fail_all` every
+// later one too.
+static thread_local long fail_after = -1;
+static thread_local bool fail_all = false, alloc_failed = false;
+void* operator new(std::size_t n) {
+    if (fail_after == 0) {
+        if (!fail_all) fail_after = -1;
+        alloc_failed = true;
+        throw std::bad_alloc();
+    }
+    if (fail_after > 0) --fail_after;
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 using namespace strata::core;
 namespace fs = std::filesystem;
@@ -1309,6 +1327,65 @@ int main() {
             check(files() == on_disk, "throws: no file of it stays");
             check(sp.bytes() == bytes && !sp.needs_room(rest), "throws: its reservation is given back");
             check(sp.size() == 1 && sp.put(img({1, 2, 3}), id, err) && sp.size() == 1, "throws: the saved version stayed, and the next write replaces it");
+        }
+    for (const bool split : {false, true})   // out of memory at every allocation of a write in turn, once or from there on, while
+        for (const bool all : {false, true}) {   // another write is in flight: only what the write itself reserved is given back
+            const SessionFileIdentity id{89, 90};
+            std::string err;
+            ConversationSpill sp;
+            check(sp.open(root / (std::string("memory") + (split ? "-split" : "") + (all ? "-all" : "")), 64 << 20, err, nullptr, &id),
+                  "memory: a persistent tier");
+            auto img = [&](std::vector<int32_t> ids) { return split ? split2(std::move(ids), 1, 1 << 10) : conv(std::move(ids), 1, 1 << 10); };
+            const auto before = img({1, 2}), grown = img({1, 2, 3});
+            const auto files = [&] { size_t n = 0; for (const auto& f : fs::directory_iterator(sp.dir())) { (void) f; ++n; } return n; };
+            const auto room = [&] {   // the largest image the tier takes without evicting: what is neither used nor reserved
+                uint64_t lo = 0, hi = sp.cap();
+                while (lo < hi) { const uint64_t mid = lo + (hi - lo + 1) / 2; if (sp.needs_room(mid)) hi = mid - 1; else lo = mid; }
+                return lo;
+            };
+            SessionWriteOptions quick;
+            quick.durable = false;
+            size_t steps = 0, refused = 0, done = 0, bad_files = 0, bad_room = 0, bad_entry = 0;
+            bool ended = false, swept = false;
+            const auto sweep = [&] {
+                const size_t none = files();
+                const uint64_t free = room();
+                for (; !ended && steps < 5000; ++steps) {
+                    std::string e;
+                    if (!sp.put(before, id, e, nullptr, quick)) break;
+                    const size_t one = files();
+                    bool ok = false;
+                    alloc_failed = false; fail_all = all; fail_after = (long) steps;
+                    try { ok = sp.put(grown, id, e, nullptr, quick); } catch (...) {}   // (with no memory at all the message cannot be made)
+                    fail_after = -1;
+                    ended = !alloc_failed;
+                    if (ended && !ok) break;
+                    ++(ok ? done : refused);
+                    const size_t n = sp.size();
+                    if (ok ? n == 0 || sp.entry(n - 1).live.ids != grown.live.ids : n != 1 || sp.entry(0).live.ids != before.live.ids) ++bad_entry;
+                    if (!ok && files() != one) ++bad_files;
+                    if (room() + sp.bytes() != free) ++bad_room;
+                    while (sp.size() > 0) sp.drop(0);
+                    if (files() != none) ++bad_files;
+                    if (bad_files || bad_room || bad_entry) break;
+                }
+            };
+            SessionWriteOptions wo;
+            wo.min_free_bytes = 1;
+            wo.free_space = [&](const std::string& p, uint64_t& out) {   // (asked for the session file: the outer write is reserved)
+                if (!swept && p.size() > 8 && p.compare(p.size() - 8, 8, ".session") == 0) { swept = true; sweep(); }
+                out = UINT64_MAX / 2;
+                return true;
+            };
+            check(sp.put(conv({9000}, 1), id, err, nullptr, wo) && swept, "memory: the other write ends well");
+            check(ended && refused > 0 && done > 1, split ? "memory: split: every allocation failed once, also after the entry was listed"
+                                                          : "memory: every allocation failed once, also after the entry was listed");
+            check(bad_entry == 0, split ? "memory: split: true with the new entry, else the saved version stays"
+                                        : "memory: true with the new entry, else the saved version stays");
+            check(bad_files == 0, split ? "memory: split: no file stays" : "memory: no file stays");
+            check(bad_room == 0, split ? "memory: split: the write's own reservation goes, once" : "memory: the write's own reservation goes, once");
+            if (bad_files || bad_room || bad_entry || !ended)
+                std::fprintf(stderr, "memory: split %d, all %d, allocation %zu: refused %zu, done %zu\n", split, all, steps, refused, done);
         }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
