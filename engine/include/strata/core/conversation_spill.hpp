@@ -527,8 +527,9 @@ public:
                 e.serial = next_serial_++;
                 files[0] = ns_.file_for(e.serial);
             }
-            const auto& f = e.file = files[0];
+            const auto& f = files[0];
             files[1] = meta_path(f);
+            e.file = f;
             SessionWriteOptions o = options;   // the floor holds for the file, its index and the other writes in flight
             if (o.min_free_bytes) o.min_free_bytes = sat(sat(o.min_free_bytes, index), others);
             size_t written = 0;
@@ -1114,7 +1115,7 @@ private:
         e.index_bytes = index.size();
         if (index.size() > kMaxIndex || e.bytes > UINT64_MAX - e.index_bytes) { error = "spill entry too large"; return false; }
         const auto need = e.charge();
-        std::vector<std::filesystem::path> files{meta_path(e.file)};
+        std::vector<std::filesystem::path> files{meta_path(e.file)};   // the index, then the stage files
         for (size_t k = 0; k < parts; ++k) files.push_back(e.part_file(k));
         uint64_t others = 0;
         if (!reserve_for(image, need, true, keep_serial, options, error, why, others)) return false;   // (its serial stays unused)
@@ -1129,11 +1130,11 @@ private:
                 if (o.min_free_bytes) o.min_free_bytes = sat(sat(o.min_free_bytes, left), sat(e.index_bytes, others));
                 size_t written = 0;
                 SessionStatus st;
-                ok = session_file_write(e.part_file(k).string(), part(k), part_id(e, id, k), written, error, o, &st);
+                ok = session_file_write(files[k + 1].string(), part(k), part_id(e, id, k), written, error, o, &st);
                 if (!ok && (st.error == SessionError::storage || st.error == SessionError::io)) why = st.error;
                 if (ok && written != e.layout[k].bytes) { error = "spill size changed during capture"; ok = false; }
             }
-            if (ok) ok = session_index_write(meta_path(e.file).string(), index, error, options, &why);
+            if (ok) ok = session_index_write(files[0].string(), index, error, options, &why);
             if (ok) {
                 std::lock_guard<std::mutex> lk(mu_);
                 e.used = ++tick_;
@@ -1146,7 +1147,7 @@ private:
                     if (!entries_[i].peer && superseded_by(entries_[i], image)) drop_locked(i);
                 return true;
             }
-        } catch (...) {   // (the reservation and every stage file go with any failure)
+        } catch (...) {
             if (listed) return true;   // (it is saved; only an entry it replaces may be left)
             threw = true;
         }
