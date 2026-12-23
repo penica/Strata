@@ -61,8 +61,21 @@ Before, a layer-split serve (`--layer-split`) had no SSD tier at all: every rest
   instead of being taken for a leftover. No new flag.
 - **One pass of idle writes.** The idle writer writes each parked conversation once per state. One that a full persistent
   tier pushes out is not written again until its conversation changes, so a tier smaller than the RAM cache keeps the most
-  recently written ones instead of rewriting the same few at every quiet period. A write refused for disk space is tried
-  again in the next quiet period (after a request) and at stop.
+  recently written ones instead of rewriting the same few at every quiet period. A write that was refused for disk space or
+  failed in a file operation is tried again in the next quiet period (after a request) and at stop.
+- **The live conversation keeps its entry.** It is written first; the idle and stop writes of the other conversations never push
+  its entry out (nor its shorter saved version, while the longer one could not be written). An eviction from RAM during a
+  request still can; it is then written again at the next idle or stop write. With a tier that has room for little more than
+  the live conversation, parked ones are therefore not written.
+- **An older copy in RAM goes after the write, not before.** A snapshot written to the persistent tier instead of being
+  parked (at idle, at stop, or because RAM cannot take it) used to drop the conversation's older copy first; now the copy
+  stays when the write is refused or fails, and a park that RAM takes drops it only once the new one is parked. Exception:
+  when RAM is too short to hold both, the older copy goes right before the new one is captured, and for a write to the tier
+  only if the tier's size, the disk and the stop's time limit allow it at that moment. Then a failed capture or a file error
+  loses both. So does a system that gives back too little of the older copy's memory: the engine reads the free RAM again and
+  rather drops the snapshot than runs the system out of memory (the log says so). This applies to every park with
+  `--conversation-spill-persist`: when RAM has room for both, both are held until the new one is stored, so the peak is
+  higher by the older copy than before.
 
 Still best effort, by design:
 
@@ -114,7 +127,7 @@ Verify in the engine log (`strata serve: conversation cache:` lines):
 | You want to see | Line |
 |---|---|
 | the tier and what the last run left | `SSD tier in <dir>, up to N MiB, kept across restarts: K conversations adopted from the last run, M MiB` (`, D oldest dropped to fit the smaller tier` when the start found less room) |
-| a write | `spilled N tokens to the SSD tier (idle\|stop\|direct\|background writer) in T ms; on SSD K, M MiB` |
+| a write (`<why>`: `idle`, `stop`, `direct`, `evicted from RAM, written in the background`, `the RAM floor after the capture`) | `spilled N tokens to the SSD tier (<why>) in T ms; on SSD K, M MiB` |
 | what the stop wrote | `... (the live conversation, stop) written ...`, `... from slot S written ...`, `P parked conversations written to the SSD tier at stop in T s (U s after QUIT)` (`(no QUIT clock: ...)` when the QUIT waited behind queued input) |
 | a refused or failed write | `could not spill N tokens to the SSD tier (why): <reason>` |
 | real reuse after a restart | `read N tokens back from the SSD tier ...`, then `strata serve: prompt L tokens = R reused + X read` with R close to N |
@@ -142,8 +155,8 @@ go only for the cap, the disk floor or a longer version of the same conversation
   scan), and when the engine falls idle. An idle engine that gets no request does not wake up for it, so removal can come later
   than N; it never comes earlier.
 - Only this engine's own entries expire: never one being read, never a write in flight, never another replica's (peer) entries,
-  never RAM-parked conversations. A conversation still parked in RAM whose SSD copy expired is not written again until it
-  changes; a new turn writes a new snapshot as usual.
+  never RAM-parked conversations. A conversation still parked in RAM, or the live one, whose SSD copy expired is not written
+  again until it changes; a new turn writes a new snapshot as usual.
 - A clock set back (an entry dated in the future) restarts that entry's age instead of removing it.
 - It does not replace the cap or the disk floor; both stay in force.
 
@@ -166,7 +179,8 @@ Every write first checks that the rest of its entry, the other writes in flight 
 cap's own eviction would free for it (the least recently used entries, never the shorter saved version of the same conversation);
 after that eviction the real free space is checked again for each file before it is written. So the floor holds when other
 programs fill the disk later, and a full tier keeps taking new conversations by replacing old ones. That is a check, not a reservation: a program writing at the same moment can still fill the
-disk; the failed write then removes its own files and the tier keeps what it had.
+disk. The failed write then removes its own files and the conversation's shorter saved version stays, but entries that the cap
+had already evicted for it are gone.
 
 Peak space: a longer version of a saved conversation is written **beside** its shorter one, which goes only once the new one is
 published. Budget at least one largest history on top of what you want kept.
@@ -193,5 +207,5 @@ own `--conversation-spill-dir` if you switch models and want to keep both.
 ## Tests
 
 The behaviour above is covered by `engine/src/core/conversation_spill_test.cpp` (adoption, partial groups, layout changes,
-replacement, disk floor with simulated free space, ENOSPC, retry) and `conversation_file_test.cpp`; they build with
+replacement, disk floor with simulated free space, ENOSPC, retry, the live conversation's entry, older copies kept on a refused write) and `conversation_file_test.cpp`; they build with
 the engine's CPU tests (`ctest -R conversation`).
