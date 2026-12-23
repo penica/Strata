@@ -45,6 +45,14 @@ SavedConversation split2(std::vector<int32_t> ids, uint8_t fill, size_t bytes = 
     s.stage_images.push_back(std::move(stage));
     return s;
 }
+// the tier's last saved version of `s` (ConversationSpill::saved_version, in either build)
+uint64_t saved_version(const ConversationSpill& sp, const SavedConversation& s) {
+#ifdef STRATA_WITH_LOOP
+    return sp.saved_version(s.live.ids, s.live.imgs, s.cvec, s.loop_key, s.checkpoints);
+#else
+    return sp.saved_version(s.live.ids, s.live.imgs, s.cvec, s.checkpoints);
+#endif
+}
 }  // namespace
 
 int main() {
@@ -960,7 +968,7 @@ int main() {
               "subminimum: and a later refused start keeps that too");
         sp.close();
     }
-    {   // SessionWriteOptions::cancel (a graceful stop's end, 18 s after QUIT): a cancelled write publishes nothing
+    {   // SessionWriteOptions::cancel (a graceful stop's end, 14 s after QUIT): a cancelled write publishes nothing
         const fs::path cdir = root / "cancel";
         const SessionFileIdentity id{51, 52};
         std::string err;
@@ -1058,6 +1066,121 @@ int main() {
         now = t0 + std::chrono::seconds(101);
         check(sp.open(root / "ir1b", 64 << 20, err, nullptr, &id, &adopted) && adopted == 0 && sp.expired_at_start() == 1,
               "ir1:  ... so a start past the TTL from then expires it (not restarted again)");
+        sp.close();
+    }
+    for (const bool split : {false, true}) {   // the live conversation's entry in idle and stop passes over a tier smaller than
+        // the parked set (single files, layer-split groups); driven as generate.cpp's spill_live and spill_persist_one drive it
+        const SessionFileIdentity id{81, 82};
+        const fs::path dir = root / (split ? "live-split" : "live");
+        std::string err;
+        size_t adopted = 0;
+        auto img = [&](std::vector<int32_t> ids) {
+            return split ? split2(std::move(ids), 1, size_t(1) << 19) : conv(std::move(ids), 1);
+        };
+        auto key = [](const SavedConversation& s) { uint64_t h = 7; for (const int32_t t : s.live.ids) h = h * 1000003u + (uint64_t) t; return h; };
+        ConversationSpill sp;
+        using ft = fs::file_time_type;
+        ft now = ft::clock::now();
+        sp.set_ttl(1000, [&] { return now; });
+        auto open = [&] { return sp.open(dir, (uint64_t(17) << 20) / 2, err, nullptr, &id, &adopted) && sp.persistent(); };
+        check(open(), "live: a persistent tier for 7 or 8 of 13");
+        SavedConversation live = img({5000, 1});
+        std::vector<SavedConversation> parked;
+        for (int c = 0; c < 12; ++c) parked.push_back(img({6000 + c, 1}));
+        SpillWriteGuard g;
+        const auto on_tier = [&](uint64_t s) { return sp.find(s).has_value(); };
+        const auto live_done = [&](uint64_t s) { return on_tier(s) || sp.expired(s); };
+        int live_writes = 0, parked_writes = 0;
+        auto write = [&](const SavedConversation& s, uint64_t keep, int& count) {
+            uint64_t serial = 0;
+            SessionError kind = SessionError::none;
+            if (sp.put(s, id, err, &serial, {}, &kind, keep)) { g.written(key(s), serial); ++count; }
+            else g.refused(key(s), kind == SessionError::storage || kind == SessionError::io);
+        };
+        auto pass = [&] {   // one idle period, or the stop: how many were written
+            g.next_period();
+            live_writes = parked_writes = 0;
+            for (int step = 0; step < 100; ++step) {
+                if (!g.skip(key(live), live_done, false)) { write(live, 0, live_writes); continue; }
+                size_t i = 0;
+                while (i < parked.size() && g.skip(key(parked[i]), on_tier, true)) ++i;
+                if (i == parked.size()) break;
+                write(parked[i], saved_version(sp, live), parked_writes);
+            }
+            return live_writes + parked_writes;
+        };
+        auto saved = [&](const SavedConversation& s) {   // tokens a prompt that continues `s` finds on the tier
+            auto prompt = s.live.ids;
+            prompt.push_back(-1);
+            return sp.best(prompt, {}, true).tokens;
+        };
+        check(pass() == 13 && live_writes == 1 && parked_writes == 12, "live: one pass writes the live and each parked one once");
+        check(saved(live) == 2, "live: the parked ones' writes did not push the live one out");
+        check(sp.size() >= 7 && saved(parked[11]) == 2 && saved(parked[0]) == 0, "live: beside it the last written stay");
+        check(pass() == 0 && pass() == 0 && saved(live) == 2, "live: then quiet, at stop too");
+        for (int c = 0; c < 9; ++c) (void) sp.put(img({7000 + c, 1}), id, err);   // evictions from RAM, which keep nothing
+        check(saved(live) == 0, "live: evictions from RAM pushed it out");
+        check(pass() == 1 && live_writes == 1 && saved(live) == 2 && pass() == 0, "live: it is written again, once, and the pushed out parked ones are not");
+        // the longer live state cannot be written: its shorter saved version is what a restart has, so that one is kept
+        const SavedConversation shorter = live;
+        live = img({5000, 1, 2});
+        live.live.gdn.assign(size_t(16) << 20, 1);
+        for (auto& p : parked) p.live.ids.push_back(2);
+        if (split) for (auto& p : parked) p.stage_images[0].live.ids.push_back(2);
+        if (split) live.stage_images[0].live.ids = live.live.ids;
+        check(pass() == 12 && live_writes == 0 && saved(shorter) == 2, "live: larger than the tier: its shorter saved version survives the pass");
+        live = img({5000, 1, 2});
+        live.live.ids.push_back(3);
+        if (split) live.stage_images[0].live.ids = live.live.ids;
+        check(pass() == 1 && live_writes == 1 && saved(live) == 4 && sp.best(shorter.live.ids, {}, true).tokens == 0,
+              "live: its next state fits and replaces the shorter one");
+        sp.close();
+        check(open() && adopted == sp.size() && saved(live) == 4, "live: a restart adopts it");
+        // the age limit removes it for good in that state (it is not written again and again by an idle engine)
+        SpillWriteGuard after;
+        after.written(key(live), saved_version(sp, live));
+        now += std::chrono::seconds(2000);
+        const uint64_t old = saved_version(sp, live);
+        check(old != 0 && sp.expire() > 0 && sp.expired(old) && !sp.find(old) && after.skip(key(live), live_done, false), "live: expired: not written again in that state");
+        check(!after.held(key(live), on_tier, true), "live: ... but it is not on the tier");
+        sp.close();
+        // a shorter copy of the live conversation written after it (it was parked) is not the one to keep
+        check(open(), "live: opened again");
+        while (sp.size() > 0) sp.drop(0);
+        uint64_t full = 0, part = 0;
+        live = img({5000, 1, 2, 3});
+        check(sp.put(live, id, err, &full) && sp.put(img({5000, 1}), id, err, &part) && part > full && saved_version(sp, live) == full,
+              "live: the entry with the most tokens is the one kept, not the newest");
+        check(saved_version(sp, img({5000, 1, 2, 3, 4})) == full && saved_version(sp, img({5000, 1})) == part && saved_version(sp, img({5000})) == 0,
+              "live: ... by what the given state extends");
+        sp.close();
+        // what is marked as pushed out while parked is written once it is the live conversation
+        SpillWriteGuard m;
+        const auto none = [](uint64_t) { return false; };
+        m.written(1, 1);
+        check(m.skip(1, none, true) && !m.skip(1, none, false), "live: a parked conversation's mark does not hold for the live one");
+        m.refused(2, false);
+        check(m.skip(2, none, false), "live: a refusal does");
+    }
+    {   // put's keep_serial: no room beside the kept entry refuses the write before anything goes
+        const SessionFileIdentity id{83, 84};
+        std::string err;
+        ConversationSpill sp;
+        uint64_t kept = 0;
+        SessionError kind = SessionError::io;
+        check(sp.open(root / "keep", (uint64_t(11) << 20) / 2, err, nullptr, &id) && sp.put(conv({1}, 1, 3 << 20), id, err, &kept) &&
+              sp.put(conv({2}, 1), id, err) && sp.size() == 2, "keep: a 3 MiB and a 1 MiB entry in 5.5 MiB");
+        check(!sp.put(conv({3}, 1, 2 << 20), id, err, nullptr, {}, &kind, kept) && kind == SessionError::none && sp.size() == 2 &&
+              err.find("live conversation") != std::string::npos, "keep: refused, and the other entry was not evicted for nothing");
+        check(!sp.put(split2({3}, 1, 3 << 19), id, err, nullptr, {}, &kind, kept) && sp.size() == 2, "keep: a split group likewise");
+        check(sp.put(conv({3}, 1), id, err, nullptr, {}, &kind, kept) && sp.find(kept) && sp.size() == 2, "keep: a smaller one evicts the other entry");
+        uint64_t avail = uint64_t(64) << 20;   // the disk: only the kept entry's bytes could make room
+        SessionWriteOptions wo;
+        wo.min_free_bytes = avail;
+        wo.free_space = [&](const std::string&, uint64_t& out) { out = avail; return true; };
+        check(!sp.put(conv({4}, 1), id, err, nullptr, wo, &kind, kept) && kind == SessionError::storage && sp.size() == 2,
+              "keep: its bytes are no credit for the disk floor");
+        check(sp.put(conv({1, 9}, 1), id, err, nullptr, {}, &kind, kept) && !sp.find(kept), "keep: a longer version of it still replaces it");
         sp.close();
     }
     fs::remove_all(root, ec);

@@ -33,7 +33,9 @@
 #include <new>
 #include <optional>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <cstdio>
 #include <filesystem>
@@ -344,6 +346,7 @@ public:
         budget_ = SpillBudget{cap, 0, 0};
         tick_ = 0;
         next_serial_ = 1;
+        expired_.clear();
         fitted_ = 0;   // (this start's count, not the sum over every open)
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
@@ -411,7 +414,6 @@ public:
     uint64_t cap() const { std::lock_guard<std::mutex> lk(mu_); return budget_.cap; }
     SpillBudget budget() const { std::lock_guard<std::mutex> lk(mu_); return budget_; }
     Entry entry(size_t i) const { std::lock_guard<std::mutex> lk(mu_); return entries_.at(i); }
-    /// the entry `serial` (a copy), if it is still listed
     /// A persistent tier keeps a saved prefix until a longer snapshot is published, and refuses the longer one when both
     /// cannot fit (room_beside_prefix_locked).  True when that refusal is certain before the snapshot exists - the longer one
     /// is at least as large as a saved prefix of it - so a caller need not capture it first.
@@ -442,6 +444,28 @@ public:
         const uint64_t need = sat(bytes, uint64_t(1) << 20);
         return need > budget_.cap || budget_.used + budget_.reserved > budget_.cap - need;
     }
+    /// The own entry that saves most of this conversation: this very state, else the version of it with the most tokens (the
+    /// newer one when equal; 0: none).  What the idle and stop writes of the other conversations must not push out while this
+    /// one is live (put's `keep_serial`).
+    uint64_t saved_version(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
+#ifdef STRATA_WITH_LOOP
+                           uint64_t loop_key,
+#endif
+                           const std::vector<ConversationCheckpoint>& checks) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::tuple<bool, size_t, uint64_t> best{false, 0, 0};   // (this very state, tokens, serial)
+        for (const auto& e : entries_)
+#ifdef STRATA_WITH_LOOP
+            if (!e.peer && superseded_by(e, ids, imgs, cvec, loop_key, checks))
+#else
+            if (!e.peer && superseded_by(e, ids, imgs, cvec, checks))
+#endif
+                best = std::max(best, {e.live.ids == ids && e.live.imgs == imgs, e.live.ids.size(), e.serial});
+        return std::get<2>(best);
+    }
+    /// `serial` went because of its age (--conversation-spill-ttl-s), not for room
+    bool expired(uint64_t serial) const { std::lock_guard<std::mutex> lk(mu_); return expired_.count(serial) != 0; }
+    /// the entry `serial` (a copy), if it is still listed
     std::optional<Entry> find(uint64_t serial) const {
         std::lock_guard<std::mutex> lk(mu_);
         const size_t i = index_locked(serial);
@@ -454,11 +478,14 @@ public:
     /// then left on the disk.  The file is written outside the lock, under a budget reserved for it.
     /// `*kind` (when given): SessionError::storage when it was refused or failed for disk space (the floor, or the disk full),
     /// io when a file operation failed (or the write was cancelled) - both may succeed when tried again later; none otherwise.
+    /// `keep_serial`: an entry the cap never evicts for this write (0: none); without room beside it the write is refused before
+    /// anything goes.  Only a longer version of the same conversation still replaces it.
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
-             uint64_t* serial_out = nullptr, const SessionWriteOptions& options = {}, SessionError* kind = nullptr) {
+             uint64_t* serial_out = nullptr, const SessionWriteOptions& options = {}, SessionError* kind = nullptr,
+             uint64_t keep_serial = 0) {
         SessionError none = SessionError::none, &why = kind ? *kind : none;
         why = SessionError::none;
-        if (!image.stage_images.empty()) return put_split(image, id, error, serial_out, options, why);
+        if (!image.stage_images.empty()) return put_split(image, id, error, serial_out, options, why, keep_serial);
         Entry e;
         e.live = stub(image.live);
         for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
@@ -471,7 +498,7 @@ public:
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20) + index;   // payload, tables, index
         uint64_t serial = 0, others = 0;
         std::filesystem::path f;
-        if (!reserve_for(image, need, keep, options, error, why, others)) return false;
+        if (!reserve_for(image, need, keep, keep_serial, options, error, why, others)) return false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             serial = next_serial_++;
@@ -509,8 +536,8 @@ public:
         for (size_t i = entries_.size(); i-- > 0;)
             if (superseded_by(entries_[i], image)) drop_locked(i);
         entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) {   // (a file larger than its estimate)
-            const size_t victim = lru_locked();
+        while (budget_.over() && entries_.size() > 1) {   // (a file larger than its estimate; never the new entry or the kept one)
+            const size_t victim = lru_locked(serial, keep_serial);
             if (victim == SIZE_MAX) break;
             drop_locked(victim);
         }
@@ -758,11 +785,13 @@ private:
         return m;
     }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
-    /// the least recently used entry this process wrote (SIZE_MAX: none - a peer's entries are never evicted here)
-    size_t lru_locked() const {
+    /// the least recently used entry this process wrote, but not `keep_a` or `keep_b` (serials; 0: none).  SIZE_MAX: none - a
+    /// peer's entries are never evicted here
+    size_t lru_locked(uint64_t keep_a = 0, uint64_t keep_b = 0) const {
         size_t b = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].peer) continue;
+            const uint64_t s = entries_[i].serial;
+            if (entries_[i].peer || s == keep_a || s == keep_b) continue;
             if (b == SIZE_MAX || entries_[i].used < entries_[b].used) b = i;
         }
         return b;
@@ -1025,7 +1054,7 @@ private:
         for (size_t k = 0; k < e.parts(); ++k) std::filesystem::remove(e.part_file(k), ec);
     }
     bool put_split(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
-                   uint64_t* serial_out, const SessionWriteOptions& options, SessionError& why) {
+                   uint64_t* serial_out, const SessionWriteOptions& options, SessionError& why, uint64_t keep_serial) {
         if (image.stage_images.size() >= kMaxStages) { error = "too many spill stages"; return false; }
         Entry e;
         e.cvec = image.cvec;
@@ -1061,7 +1090,7 @@ private:
         if (index.size() > kMaxIndex || e.bytes > UINT64_MAX - e.index_bytes) { error = "spill entry too large"; return false; }
         const auto need = e.charge();
         uint64_t others = 0;
-        if (!reserve_for(image, need, true, options, error, why, others)) return false;   // (its serial stays unused)
+        if (!reserve_for(image, need, true, keep_serial, options, error, why, others)) return false;   // (its serial stays unused)
         bool ok = true;
         uint64_t left = e.bytes;   // the stage files not written yet
         try {
@@ -1099,32 +1128,32 @@ private:
     }
     static uint64_t sat(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
     /// The tier is on and `need` fits beside what must stay: a persistent tier (`keep`) keeps every saved prefix of `image`
-    /// until the new entry is published.
-    bool admissible_locked(const SavedConversation& image, uint64_t need, bool keep, std::string& error) const {
+    /// until the new entry is published, and `keep_serial`'s entry stays whatever happens.
+    bool admissible_locked(const SavedConversation& image, uint64_t need, bool keep, uint64_t keep_serial, std::string& error) const {
         if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
         if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
-        return !keep || room_beside_prefix_locked(image, need, error);
+        return (!keep && !keep_serial) || room_beside_kept_locked(image, need, keep, keep_serial, error);
     }
     /// Reserves `need` for a write of `image`, evicting for it under the cap; `others`: the writes in flight beside it.
     /// The order matters.  Under the lock: admissible, and what eviction would free (the credit).  Without it: the disk query,
     /// which may block.  Under the lock again: admissible once more, and only then eviction - nothing is evicted for a write the
     /// disk cannot take.  The credit lowers only this first check; every file then checks the real free space.
-    bool reserve_for(const SavedConversation& image, uint64_t need, bool keep, const SessionWriteOptions& options,
-                     std::string& error, SessionError& why, uint64_t& others) {
+    bool reserve_for(const SavedConversation& image, uint64_t need, bool keep, uint64_t keep_serial,
+                     const SessionWriteOptions& options, std::string& error, SessionError& why, uint64_t& others) {
         uint64_t credit = 0;
         std::filesystem::path dir;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (!admissible_locked(image, need, keep, error)) return false;
+            if (!admissible_locked(image, need, keep, keep_serial, error)) return false;
             others = budget_.reserved;
-            credit = eviction_credit_locked(image, need, keep);
+            credit = eviction_credit_locked(image, need, keep, keep_serial);
             dir = ns_.dir();
         }
         if (!space_ok(dir, need, others, credit, options, error)) { why = SessionError::storage; return false; }
         std::lock_guard<std::mutex> lk(mu_);
-        if (!admissible_locked(image, need, keep, error)) return false;
+        if (!admissible_locked(image, need, keep, keep_serial, error)) return false;
         while (!budget_.reserve(need)) {
-            const size_t victim = victim_locked(image, keep);
+            const size_t victim = victim_locked(image, keep, keep_serial);
             if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
             drop_locked(victim);
         }
@@ -1143,6 +1172,7 @@ private:
         size_t n = 0;
         for (size_t i = entries_.size(); i-- > 0;)
             if (overdue(entries_[i], now)) {
+                expired_.insert(entries_[i].serial);
                 drop_locked(i);
                 ++n;
             }
@@ -1160,22 +1190,28 @@ private:
         error = "kept the SSD tier as it is: " + why;
         return false;
     }
-    /// A persistent tier keeps every entry this one extends until it is published; false when both cannot fit.
-    bool room_beside_prefix_locked(const SavedConversation& image, uint64_t need, std::string& error) const {
-        uint64_t held = budget_.reserved;
-        for (const auto& old : entries_)
-            if (!old.peer && superseded_by(old, image)) held = sat(held, old.charge());
-        if (held <= budget_.cap && need <= budget_.cap - held) return true;
-        error = "no room for the longer snapshot beside its saved prefix (the prefix is kept)";
+    /// A persistent tier (`keep`) keeps every entry this one extends until it is published, and `keep_serial`'s entry stays;
+    /// false when `need` does not fit beside them.
+    bool room_beside_kept_locked(const SavedConversation& image, uint64_t need, bool keep, uint64_t keep_serial, std::string& error) const {
+        uint64_t held = budget_.reserved, kept = 0;
+        for (const auto& old : entries_) {
+            if (old.peer) continue;
+            if (keep && superseded_by(old, image)) held = sat(held, old.charge());
+            else if (keep_serial && old.serial == keep_serial) kept = old.charge();
+        }
+        const auto fits = [&](uint64_t h) { return h <= budget_.cap && need <= budget_.cap - h; };
+        if (fits(sat(held, kept))) return true;
+        error = fits(held) ? "no room beside the live conversation's saved entry (that one is kept)"
+                           : "no room for the longer snapshot beside its saved prefix (the prefix is kept)";
         return false;
     }
     /// The entry the cap's eviction takes next for `image` (never a peer's): a persistent tier (`keep`) the least recently used
-    /// that is not a saved prefix of it; a temporary one an entry it extends first, then the least recently used.  `gone`:
-    /// entries already taken in a simulation.  SIZE_MAX: none left.
-    size_t victim_locked(const SavedConversation& image, bool keep, const std::vector<char>* gone = nullptr) const {
+    /// that is not a saved prefix of it; a temporary one an entry it extends first, then the least recently used.  Never
+    /// `keep_serial`'s.  `gone`: entries already taken in a simulation.  SIZE_MAX: none left.
+    size_t victim_locked(const SavedConversation& image, bool keep, uint64_t keep_serial, const std::vector<char>* gone = nullptr) const {
         size_t b = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].peer || (gone && (*gone)[i])) continue;
+            if (entries_[i].peer || (keep_serial && entries_[i].serial == keep_serial) || (gone && (*gone)[i])) continue;
             if (superseded_by(entries_[i], image)) {
                 if (keep) continue;   // (kept until this one is published)
                 return i;
@@ -1185,11 +1221,11 @@ private:
         return b;
     }
     /// The bytes the cap's eviction would free for a write of `need` (the same victims, in the same order), nothing removed
-    uint64_t eviction_credit_locked(const SavedConversation& image, uint64_t need, bool keep) const {
+    uint64_t eviction_credit_locked(const SavedConversation& image, uint64_t need, bool keep, uint64_t keep_serial) const {
         std::vector<char> gone(entries_.size(), 0);
         uint64_t used = budget_.used, credit = 0;
         while (need <= budget_.cap && used + budget_.reserved > budget_.cap - need) {
-            const size_t v = victim_locked(image, keep, &gone);
+            const size_t v = victim_locked(image, keep, keep_serial, &gone);
             if (v == SIZE_MAX) break;
             gone[v] = 1;
             const uint64_t c = entries_[v].charge();
@@ -1217,6 +1253,7 @@ private:
     size_t fitted_ = 0;   // valid entries the start dropped to fit a smaller cap
     int64_t ttl_s_ = 0;
     size_t expired_at_start_ = 0;
+    std::unordered_set<uint64_t> expired_;   // serials this run removed for their age (never reused within a run)
     std::function<std::filesystem::file_time_type()> now_ = [] { return std::filesystem::file_time_type::clock::now(); };
     SpillNamespace ns_;
     /// another replica's SSD tier folder (read-only) and where it lives
@@ -1368,31 +1405,34 @@ private:
 /// written (its serial, while the tier holds it), not to be written again in that state (it left a persistent tier - pushed
 /// out for room, expired, or did not read back - or the cost rule or the tier refused it), or refused for disk space or
 /// failed in a file operation (tried again in the next idle period).
+/// `once` (the parked conversations of a persistent tier): an entry gone from the tier is not written again, or a tier smaller
+/// than the parked set would be rewritten without end.  Without it (a temporary tier, and the live conversation, whose entry
+/// the idle and stop writes themselves never push out: put's `keep_serial`) it is written again.
 /// keep_only() bounds it to the states still parked.  One thread (the serve loop) only.
 class SpillWriteGuard {
 public:
-    /// true: `key` is on the tier (`on_tier(serial)`).  A written key the tier no longer holds is forgotten, and when the tier
-    /// is persistent (it keeps what it reads back, so the entry went for room or did not read back) not written again.
-    bool held(uint64_t key, const std::function<bool(uint64_t)>& on_tier, bool persistent) {
+    /// true: `key` is on the tier (`on_tier(serial)`).  A written key the tier no longer holds is forgotten, and with `once` not
+    /// written again (a persistent tier keeps what it reads back, so the entry went for room or did not read back).
+    bool held(uint64_t key, const std::function<bool(uint64_t)>& on_tier, bool once) {
         const auto it = done_.find(key);
         if (it == done_.end()) return false;
         if (on_tier(it->second)) return true;
         done_.erase(it);
-        if (persistent) skip_[key] = kForGood;
+        if (once) skip_[key] = kGone;
         return false;
     }
     /// true: not to be written now (on the tier, pushed out, refused in this state, or short of space in this period)
-    bool skip(uint64_t key, const std::function<bool(uint64_t)>& on_tier, bool persistent) {
-        if (held(key, on_tier, persistent)) return true;
+    bool skip(uint64_t key, const std::function<bool(uint64_t)>& on_tier, bool once) {
+        if (held(key, on_tier, once)) return true;
         const auto it = skip_.find(key);
-        return it != skip_.end() && (it->second == kForGood || it->second == period_);
+        return it != skip_.end() && (it->second == kForGood || it->second == period_ || (once && it->second == kGone));
     }
     void written(uint64_t key, uint64_t serial) { done_[key] = serial; skip_.erase(key); }
     /// not written: `again` (disk space or a failed file operation: SessionError::storage, io) is tried again next period;
     /// anything else (refused by the cost rule or the tier's own rules) not in this state
     void refused(uint64_t key, bool again) { skip_[key] = again ? period_ : kForGood; }
     /// a new idle period (a request came in between): refusals for space may be tried again
-    void next_period() { if (++period_ == kForGood) period_ = 0; }
+    void next_period() { if (++period_ == kGone) period_ = 0; }
     /// forgets every state that is not in `keys` (the parked conversations and the live one)
     void keep_only(std::vector<uint64_t> keys) {
         std::sort(keys.begin(), keys.end());
@@ -1404,9 +1444,9 @@ public:
     size_t size() const { return done_.size() + skip_.size(); }
 
 private:
-    static constexpr uint64_t kForGood = UINT64_MAX;
+    static constexpr uint64_t kForGood = UINT64_MAX, kGone = UINT64_MAX - 1;   // refused; written, but gone from the tier
     std::unordered_map<uint64_t, uint64_t> done_;   // key -> serial on the tier
-    std::unordered_map<uint64_t, uint64_t> skip_;   // key -> period refused for space, or kForGood
+    std::unordered_map<uint64_t, uint64_t> skip_;   // key -> period refused for space, kForGood or kGone
     uint64_t period_ = 0;
 };
 

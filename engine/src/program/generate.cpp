@@ -18599,8 +18599,9 @@ int main(int argc, char** argv) {
         };
         // Writes one parked conversation to the SSD tier (on either thread, once spill_ready said yes); its SSD serial, 0 when it
         // could not be written.  Never throws.
+        // `keep`: the serial of an entry this write must not push out (0: none).
         auto spill_write = [&](const strata::core::SavedConversation& img, const char* why,
-                               strata::core::SessionError* kind = nullptr) -> uint64_t {
+                               strata::core::SessionError* kind = nullptr, uint64_t keep = 0) -> uint64_t {
             try {
                 std::string e;
                 uint64_t serial = 0;
@@ -18629,7 +18630,7 @@ int main(int argc, char** argv) {
                         return 0;
                     }
                 }
-                const bool ok = spill_id && spill.put(img, *spill_id, e, &serial, wo, kind);
+                const bool ok = spill_id && spill.put(img, *spill_id, e, &serial, wo, kind, keep);
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 if (ok) {
                     if (const auto en = spill.find(serial)) {
@@ -18676,7 +18677,10 @@ int main(int argc, char** argv) {
         // freed (spill_reclaim), or reused as it is when the next request wants it (the restore below).  The RAM gate's own
         // evictions wait for the writer, so the memory they free shows up in the reading.
         // What the idle and stop writers did, by conversation state: see SpillWriteGuard (written while the tier holds it;
-        // pushed out of a persistent tier or refused: not again in that state; short of disk space: again next idle period)
+        // pushed out of a persistent tier or refused: not again in that state; short of disk space: again next idle period).
+        // The live conversation is written first, so its entry would be the oldest of the pass and the first to go: the
+        // parked and slot writes that follow keep it (spill_live_entry), and it is written again when something else (an
+        // eviction from RAM) pushed it out.  Only its age limit removes it for good in that state.
         strata::core::SpillWriteGuard spill_guard;
         uint64_t spill_live_key = 0;   // the live conversation's state, kept by spill_guard.keep_only()
         const auto spill_on_tier = [&](uint64_t serial) { return spill.find(serial).has_value(); };
@@ -18699,10 +18703,19 @@ int main(int argc, char** argv) {
             return spill_key_of(img.live.ids, img.live.imgs, img.cvec, 0);
 #endif
         };
-        auto spill_held_key = [&](uint64_t key) -> bool { return spill_guard.held(key, spill_on_tier, spill.persistent()); };
+        const auto spill_live_done = [&](uint64_t serial) { return spill_on_tier(serial) || spill.expired(serial); };
         auto spill_skip = [&](uint64_t key) -> bool { return spill_guard.skip(key, spill_on_tier, spill.persistent()); };
         auto spill_held = [&](const strata::core::SavedConversation& img) -> bool {
-            return spill_held_key(spill_key(img));
+            return spill_guard.held(spill_key(img), spill_on_tier, spill.persistent());
+        };
+        // the live conversation's entry, or its shorter saved version while the longer one could not be written (0: none)
+        auto spill_live_entry = [&]() -> uint64_t {
+            if (!live_ok || live.empty() || batch_direct_slot) return 0;   // (batch_direct_slot: `live` names a slot's tokens)
+#ifdef STRATA_WITH_LOOP
+            return spill.saved_version(live, live_imgs, cvec_cached, loop_key_cached, checks);
+#else
+            return spill.saved_version(live, live_imgs, cvec_cached, checks);
+#endif
         };
         std::optional<strata::core::BackgroundWriter<strata::core::SavedConversation>> spill_writer;
         // what the RAM evictions for an SSD read did (counted while `on`), so its log says what moved
@@ -18747,7 +18760,7 @@ int main(int argc, char** argv) {
                 }
                 const uint64_t key = spill_key(img);
                 spill_direct_kind = strata::core::SessionError::none;
-                const uint64_t serial = spill_write(img, "direct", &spill_direct_kind);
+                const uint64_t serial = spill_write(img, "direct", &spill_direct_kind, at_rest ? spill_live_entry() : 0);
                 if (serial != 0) spill_guard.written(key, serial);
                 return serial != 0;
             };
@@ -18772,7 +18785,7 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     strata::core::SessionError kind = strata::core::SessionError::none;
-                    const uint64_t serial = spill_write(*img, why, &kind);
+                    const uint64_t serial = spill_write(*img, why, &kind, spill_live_entry());
                     if (serial != 0) {
                         spill_guard.written(key, serial);
                         ++spill_persisted;
@@ -19300,7 +19313,7 @@ int main(int argc, char** argv) {
                 const uint64_t key = spill_key_of(live, live_imgs, cvec_cached, 0);
 #endif
                 spill_live_key = key;
-                if (spill_skip(key)) return false;
+                if (spill_guard.skip(key, spill_live_done, false)) return false;
 #ifdef STRATA_WITH_LOOP
                 if (spill.refuses_longer(live, live_imgs, cvec_cached, loop_key_cached, checks)) {
 #else
@@ -19327,7 +19340,7 @@ int main(int argc, char** argv) {
                 catch (const std::bad_alloc&) {
                     std::fprintf(stderr, "strata serve: conversation cache: allocation failed; the live conversation is not written\n");
                 }
-                if (!spill_held_key(key))   // (refused: not again in this state; short of space or a failed file operation: next period)
+                if (!spill_guard.held(key, spill_live_done, false))   // (refused: not again in this state; short of space or a failed file operation: next period)
                     spill_guard.refused(key, spill_direct_kind == strata::core::SessionError::storage ||
                                              spill_direct_kind == strata::core::SessionError::io);
                 return true;
