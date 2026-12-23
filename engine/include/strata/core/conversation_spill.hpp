@@ -516,53 +516,58 @@ public:
         const bool keep = persistent();   // a persistent tier charges the index and keeps the prefix until this is published
         const uint64_t index = keep ? encode_index(e, id).size() : 0;   // (its size does not depend on the values)
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20) + index;   // payload, tables, index
-        uint64_t serial = 0, others = 0;
-        std::filesystem::path f;
+        uint64_t others = 0;
+        std::filesystem::path files[2];   // the session file, its index
         if (!reserve_for(image, need, keep, keep_serial, options, error, why, others)) return false;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            serial = next_serial_++;
-            f = ns_.file_for(serial);
-        }
-        SessionWriteOptions o = options;   // the floor holds for the file, its index and the other writes in flight
-        if (o.min_free_bytes) o.min_free_bytes = sat(sat(o.min_free_bytes, index), others);
-        size_t written = 0;
-        bool ok = false;
-        SessionStatus st;
+        // whichever way it ends without the entry listed, an exception too: no file of it stays, and its reservation goes
+        bool listed = false, threw = false;
         try {
-            ok = session_file_write(f.string(), image, id, written, error, o, &st);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                e.serial = next_serial_++;
+                files[0] = ns_.file_for(e.serial);
+            }
+            const auto& f = e.file = files[0];
+            files[1] = meta_path(f);
+            SessionWriteOptions o = options;   // the floor holds for the file, its index and the other writes in flight
+            if (o.min_free_bytes) o.min_free_bytes = sat(sat(o.min_free_bytes, index), others);
+            size_t written = 0;
+            SessionStatus st;
+            bool ok = session_file_write(f.string(), image, id, written, error, o, &st);
             if (!ok && (st.error == SessionError::storage || st.error == SessionError::io)) why = st.error;
+            e.bytes = written;
+            if (ok && keep && !meta_write(f, e, id, options, error, &why)) {   // outside the lock, like the session file
+                error = "the entry's index file could not be written: " + error;
+                ok = false;
+            }
+            if (ok) {
+                std::lock_guard<std::mutex> lk(mu_);
+                const uint64_t serial = e.serial;
+                e.index_bytes = index;
+                e.fresh = now_();
+                e.used = ++tick_;
+                const uint64_t charge = e.charge();
+                entries_.push_back(std::move(e));
+                budget_.finish(need, charge);
+                listed = true;
+                if (serial_out) *serial_out = serial;
+                // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
+                for (size_t i = entries_.size() - 1; i-- > 0;)
+                    if (superseded_by(entries_[i], image)) drop_locked(i);
+                while (budget_.over() && entries_.size() > 1) {   // (a file larger than its estimate; never the new entry or the kept one)
+                    const size_t victim = lru_locked(serial, keep_serial);
+                    if (victim == SIZE_MAX) break;
+                    drop_locked(victim);
+                }
+                return true;
+            }
         } catch (...) {
-            error = "the entry could not be written";
+            if (listed) return true;   // (it is saved; only an entry it replaces may be left)
+            threw = true;
         }
-        e.serial = serial; e.file = f; e.bytes = written;
-        if (ok && keep && !meta_write(f, e, id, options, error, &why)) {   // outside the lock, like the session file
-            error = "the entry's index file could not be written: " + error;
-            ok = false;
-        }
-        if (!ok) {
-            std::error_code ec;
-            std::filesystem::remove(f, ec);
-            std::lock_guard<std::mutex> lk(mu_);
-            budget_.finish(need, 0);
-            return false;
-        }
-        e.index_bytes = index;
-        std::lock_guard<std::mutex> lk(mu_);
-        e.fresh = now_();
-        budget_.finish(need, e.charge());
-        e.used = ++tick_;
-        // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
-        for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image)) drop_locked(i);
-        entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) {   // (a file larger than its estimate; never the new entry or the kept one)
-            const size_t victim = lru_locked(serial, keep_serial);
-            if (victim == SIZE_MAX) break;
-            drop_locked(victim);
-        }
-        if (serial_out) *serial_out = serial;
-        return true;
+        unwritten(need, files, 2);
+        if (threw) error = "the entry could not be written";
+        return false;
     }
 
     /// The entry and the prefix it gives `prompt`, by the RAM cache's rule (ConversationCache::best): its live state or a
@@ -1109,9 +1114,11 @@ private:
         e.index_bytes = index.size();
         if (index.size() > kMaxIndex || e.bytes > UINT64_MAX - e.index_bytes) { error = "spill entry too large"; return false; }
         const auto need = e.charge();
+        std::vector<std::filesystem::path> files{meta_path(e.file)};
+        for (size_t k = 0; k < parts; ++k) files.push_back(e.part_file(k));
         uint64_t others = 0;
         if (!reserve_for(image, need, true, keep_serial, options, error, why, others)) return false;   // (its serial stays unused)
-        bool ok = true;
+        bool ok = true, listed = false, threw = false;
         uint64_t left = e.bytes;   // the stage files not written yet
         try {
             for (size_t k = 0; ok && k < parts; ++k) {
@@ -1133,18 +1140,27 @@ private:
                 e.fresh = now_();
                 entries_.push_back(std::move(e));
                 budget_.finish(need, need);
+                listed = true;
                 if (serial_out) *serial_out = entries_.back().serial;
                 for (size_t i = entries_.size() - 1; i-- > 0;)
                     if (!entries_[i].peer && superseded_by(entries_[i], image)) drop_locked(i);
                 return true;
             }
         } catch (...) {   // (the reservation and every stage file go with any failure)
-            error = "a split entry could not be written";
+            if (listed) return true;   // (it is saved; only an entry it replaces may be left)
+            threw = true;
         }
-        remove_files(e);   // (outside the lock: no index names them yet)
+        unwritten(need, files.data(), files.size());
+        if (threw) error = "a split entry could not be written";
+        return false;
+    }
+    /// A write ended without its entry listed: its files go (outside the lock: nothing names them yet), then its reservation.
+    /// The names are made before, so that this needs no memory.
+    void unwritten(uint64_t need, const std::filesystem::path* files, size_t n) noexcept {
+        std::error_code ec;
+        for (size_t i = 0; i < n; ++i) std::filesystem::remove(files[i], ec);
         std::lock_guard<std::mutex> lk(mu_);
         budget_.finish(need, 0);
-        return false;
     }
     static uint64_t sat(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
     /// The tier is on and `need` fits beside what must stay: a persistent tier (`keep`) keeps every saved prefix of `image`

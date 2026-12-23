@@ -1274,6 +1274,42 @@ int main() {
         sp.close();
         check(!sp.would_take(grown, 1, {}), "aside: would_take: no tier");
     }
+    for (const bool split : {false, true})   // a write that throws (out of memory) leaves no file and no reservation
+        for (const std::string step : {".session", ".meta"}) {
+            const SessionFileIdentity id{87, 88};
+            std::string err;
+            ConversationSpill sp;
+            check(sp.open(root / ("throws" + step + (split ? "-split" : "")), 64 << 20, err, nullptr, &id), "throws: a persistent tier");
+            auto img = [&](std::vector<int32_t> ids) {
+                SavedConversation s = conv(std::move(ids), 1, 1 << 16);
+                if (split) {
+                    SavedConversation stage = s;
+                    s.layer_hi = 20; stage.layer_lo = 20; stage.layer_hi = 40;
+                    s.stage_images.push_back(std::move(stage));
+                }
+                return s;
+            };
+            check(sp.put(img({1, 2}), id, err), "throws: a saved entry");
+            const auto files = [&] { size_t n = 0; for (const auto& f : fs::directory_iterator(sp.dir())) { (void) f; ++n; } return n; };
+            const size_t bytes = sp.bytes(), on_disk = files();
+            const uint64_t rest = sp.cap() - bytes - (uint64_t(1) << 20) - 4096;   // (put() adds 1 MiB for the file's tables)
+            check(sp.would_take(img({7}), rest, {}) && !sp.needs_room(rest), "throws: the rest of the tier is free");
+            bool thrown = false;
+            SessionWriteOptions wo;
+            wo.min_free_bytes = 1;
+            wo.free_space = [&](const std::string& p, uint64_t& out) {   // (asked for the session file, then for the index)
+                if (p.size() > step.size() && p.compare(p.size() - step.size(), step.size(), step) == 0) { thrown = true; throw std::bad_alloc(); }
+                out = UINT64_MAX / 2;
+                return true;
+            };
+            bool ok = true, escaped = false;
+            err.clear();
+            try { ok = sp.put(img({1, 2, 3}), id, err, nullptr, wo); } catch (...) { escaped = true; }
+            check(thrown && !escaped && !ok && !err.empty(), "throws: put() reports it");
+            check(files() == on_disk, "throws: no file of it stays");
+            check(sp.bytes() == bytes && !sp.needs_room(rest), "throws: its reservation is given back");
+            check(sp.size() == 1 && sp.put(img({1, 2, 3}), id, err) && sp.size() == 1, "throws: the saved version stayed, and the next write replaces it");
+        }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
