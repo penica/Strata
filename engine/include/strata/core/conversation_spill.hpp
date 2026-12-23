@@ -436,6 +436,26 @@ public:
             }
         return largest > 0 && (held > budget_.cap || largest > budget_.cap - held);
     }
+    /// put() of `image` (its tokens, pictures and checkpoints' tokens are read; `bytes`: its size with its state) would pass the
+    /// tier's own rules and the disk floor now, by an estimate of its files' size.  For a caller that has to give something up
+    /// before the write; the write can still fail in a file operation.  `keep_serial`: as put()'s.
+    bool would_take(const SavedConversation& image, uint64_t bytes, const SessionWriteOptions& options, uint64_t keep_serial = 0) const {
+        uint64_t need = sat(bytes, uint64_t(1) << 20), others = 0, credit = 0;
+        const auto index = [&](const ConversationCheckpoint& c) { need = sat(need, 16 + c.ids.size() * sizeof(int32_t) + c.imgs.size() * 16); };
+        index(image.live);
+        for (const auto& c : image.checkpoints) index(c);
+        std::string why;
+        std::filesystem::path dir;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const bool keep = ns_.persistent();
+            if (!admissible_locked(image, need, keep, keep_serial, why)) return false;
+            others = budget_.reserved;
+            credit = eviction_credit_locked(image, need, keep, keep_serial);
+            dir = ns_.dir();
+        }
+        return space_ok(dir, need, others, credit, options, why);
+    }
     /// A write of an image of `bytes` would evict other entries first (the cap is full): a caller short of time skips it
     /// rather than evict for a write that may not finish
     bool needs_room(uint64_t bytes) const {

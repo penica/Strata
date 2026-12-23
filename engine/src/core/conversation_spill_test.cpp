@@ -1,4 +1,5 @@
 // The conversation cache's SSD tier: its folder per engine process and its budget (conversation_spill.hpp).  No GPU, no model.
+#include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_spill.hpp"
 
 #include <algorithm>
@@ -1182,6 +1183,96 @@ int main() {
               "keep: its bytes are no credit for the disk floor");
         check(sp.put(conv({1, 9}, 1), id, err, nullptr, {}, &kind, kept) && !sp.find(kept), "keep: a longer version of it still replaces it");
         sp.close();
+    }
+    for (const bool split : {false, true}) {   // a snapshot written to the tier instead of parked (idle, stop, or RAM cannot take it):
+        // the older copies in RAM go only once it is written (SupersededCopies, as generate.cpp's park_source uses it)
+        const SessionFileIdentity id{85, 86};
+        std::string err;
+        ConversationSpill sp;
+        check(sp.open(root / (split ? "aside-split" : "aside"), 64 << 20, err, nullptr, &id), "aside: a persistent tier");
+        auto img = [&](std::vector<int32_t> ids, std::vector<std::vector<int32_t>> chain) {
+            SavedConversation s = conv(std::move(ids), 1, 1 << 16);
+            for (auto& c : chain) { s.checkpoints.emplace_back(); s.checkpoints.back().ids = std::move(c); }
+            if (split) {
+                SavedConversation stage = s;
+                s.layer_hi = 20; stage.layer_lo = 20; stage.layer_hi = 40;
+                s.stage_images.push_back(std::move(stage));
+            }
+            return s;
+        };
+        ConversationCache cache(8 << 20, 4);
+        // `older` was parked with its reply as generated; the client re-rendered it: superseded through the checkpoints only
+        const std::vector<int32_t> old_prompt = {1, 2, 3, 20, 900, 5};
+        check(cache.put(img({1, 2, 3, 20, 900}, {{1, 2, 3}, {1, 2, 3, 20}})) && cache.put(img({500, 501}, {})), "aside: it and another conversation in RAM");
+        const uint64_t serial = cache.serial_at(0), other = cache.serial_at(1);
+        const size_t bytes = cache.bytes();
+        const auto grown = img({1, 2, 3, 20, 30, 901}, {{1, 2, 3}, {1, 2, 3, 20}, {1, 2, 3, 20, 30}});
+        SessionWriteOptions wo;
+        wo.min_free_bytes = 1;
+        uint64_t avail = 0;
+        wo.free_space = [&](const std::string&, uint64_t& out) { out = avail; return true; };
+        auto save = [&] {
+            SupersededCopies older(cache);
+            older.take(grown.live.ids, grown.live.imgs, grown.checkpoints, grown.cvec);
+            check(older.size() == 1 && cache.size() == 1 && cache.bytes() < bytes, "aside: its budget is free for the snapshot");
+            if (!sp.put(grown, id, err, nullptr, wo)) return false;
+            return older.release() == 1;
+        };
+        auto intact = [&] {
+            return cache.size() == 2 && cache.serial_at(0) == serial && cache.serial_at(1) == other && cache.bytes() == bytes &&
+                   cache.superseded() == 0 && cache.best(old_prompt, {}, true).tokens == 5;
+        };
+        check(!save() && intact(), "aside: refused for disk space: the older copy is back in its place");
+        avail = UINT64_MAX / 2;
+        wo.fault = [](const char* step) { return std::string(step) == "rename" ? EIO : 0; };
+        check(!save() && intact() && sp.size() == 0, "aside: failed at its last step: the same");
+        wo.fault = {};
+        check(save() && cache.size() == 1 && cache.serial_at(0) == other && cache.superseded() == 1 && sp.size() == 1, "aside: written: the older copy goes");
+        {   // RAM short: beside them, only instead of them, or not at all - and in that case nothing is dropped
+            ConversationCache c(8 << 20, 4);
+            check(c.put(img({1, 2, 3, 20, 900}, {{1, 2, 3}, {1, 2, 3, 20}})), "aside: parked");
+            const uint64_t b = c.bytes(), snapshot = b + 70, floor = 30, need = snapshot + floor, kept = c.serial_at(0);
+            // as park_source: whether the capture is made; `back`: what their release gives back
+            auto park = [&](uint64_t available, bool known, uint64_t back, bool stored, bool to_tier = false, bool takes = true) {
+                SupersededCopies older(c);
+                older.take(grown.live.ids, grown.live.imgs, grown.checkpoints, grown.cvec);
+                check(older.bytes() == b, "aside: their bytes");
+                const auto reading = [&] { return known ? std::optional<uint64_t>(available) : std::nullopt; };
+                const bool fits = (known && available >= need) ||
+                                  older.make_way(reading(), snapshot, floor, to_tier, [&] { return takes; }, [&](size_t n) {
+                    check(n == 1 && older.size() == 0, "aside: released before the second reading");
+                    available += back;
+                    return reading();
+                });
+                if (fits && stored) older.release();
+                return fits;
+            };
+            const auto back_in_place = [&] { return c.size() == 1 && c.serial_at(0) == kept; };
+            const auto put_again = [&] { return c.put(img({1, 2, 3, 20, 900}, {{1, 2, 3}, {1, 2, 3, 20}})) && c.bytes() == b; };
+            check(!park(need, false, b, true) && back_in_place(), "aside: RAM unknown: refused, and they are back");
+            check(!park(99, true, b, true) && back_in_place(), "aside: a byte short even with theirs: refused, and they are back");
+            check(!park(99, true, b, true, true) && back_in_place(), "aside: ... a write to the tier too: its floor counts before they go");
+            check(!park(100, true, b, true, true, false) && back_in_place(), "aside: the tier would not take it: refused, and they are back");
+            check(park(need, true, b, false) && back_in_place(), "aside: room for both, the write failed: they are back");
+            check(!park(100, true, b - 1, true) && c.size() == 0, "aside: less came back than their bytes: the second reading refuses a park");
+            check(put_again() && park(100, true, b, true) && c.size() == 0, "aside: just enough with theirs: they go before the capture");
+            check(put_again() && park(100, true, b - floor, true, true) && c.size() == 0,
+                  "aside: a write to the tier goes ahead while the second reading covers the snapshot");
+            check(put_again() && !park(100, true, b - floor - 1, true, true) && c.size() == 0,
+                  "aside: ... and not without room for the snapshot itself");
+            SupersededCopies none(c);
+            check(none.fits(need, need) && !none.fits(need - 1, need) && !none.fits(std::nullopt, 0), "aside: none: the plain reading decides");
+        }
+        // would_take: asked before their memory is given up for the write
+        check(sp.would_take(grown, grown.bytes(), wo) && !sp.would_take(grown, uint64_t(65) << 20, wo), "aside: would_take: the tier's size");
+        uint64_t beside = 0;
+        const uint64_t whole = sp.cap() - (uint64_t(1) << 20) - 4096;   // (put() adds 1 MiB for the file's tables)
+        check(sp.put(img({9000, 1}, {}), id, err, &beside) && sp.would_take(img({7777}, {}), whole, {}) &&
+              !sp.would_take(img({7777}, {}), whole, {}, beside), "aside: would_take: room beside the entry the write keeps");
+        avail = 1 << 16;
+        check(!sp.would_take(grown, grown.bytes(), wo), "aside: would_take: the disk");
+        sp.close();
+        check(!sp.would_take(grown, 1, {}), "aside: would_take: no tier");
     }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);

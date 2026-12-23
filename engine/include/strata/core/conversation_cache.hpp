@@ -17,6 +17,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -721,10 +722,12 @@ public:
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
 #ifdef STRATA_WITH_LOOP
-                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0) {
+                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0,
 #else
-                           std::vector<size_t>* dropped_tokens = nullptr) {
+                           std::vector<size_t>* dropped_tokens = nullptr,
 #endif
+                           // (SupersededCopies: moved there with their serials, not destroyed)
+                           std::vector<std::pair<uint64_t, SavedConversation>>* taken = nullptr) {
         bool had_sup = false;
         uint32_t sup_hits = 0;
         const size_t dropped = drop_superseded_impl(ids, images, checkpoints, cvec, dropped_tokens,
@@ -732,7 +735,7 @@ public:
 #ifdef STRATA_WITH_LOOP
                                                     , loop_key
 #endif
-                                                    );
+                                                    , taken);
         if (gdsf_ && had_sup && !ids.empty()) {
             TakenHint hint;
             hint.valid = true;
@@ -786,6 +789,19 @@ public:
         return false;
     }
     size_t superseded() const { return superseded_; }
+    /// An entry drop_superseded() moved out, back in its place under its serial (entries_ are in serial order: the least
+    /// recently active first).  False when it no longer fits; nothing is evicted for it.
+    bool restore(uint64_t serial, SavedConversation&& image) {
+        const size_t n = image.bytes();
+        if (!enabled() || entries_.size() >= slots_ || n > budget_ || bytes() > budget_ - n) return false;
+        const auto at = std::lower_bound(serials_.begin(), serials_.end(), serial) - serials_.begin();
+        serials_.insert(serials_.begin() + at, serial);
+        try { entries_.insert(entries_.begin() + at, std::move(image)); }
+        catch (...) { serials_.erase(serials_.begin() + at); throw; }
+        bytes_ += n;
+        --superseded_;
+        return true;
+    }
     /// --conversation-cache-park-gain N: the longest parked entry this conversation's outgoing state supersedes, in
     /// tokens, 0 when it has none.  It is the entry drop_superseded() would remove, so the caller can tell whether a
     /// park now would only rewrite what a turn from now drops: the prefix such an entry holds is this conversation's
@@ -1043,10 +1059,9 @@ private:
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
                                 std::vector<size_t>* dropped_tokens, bool* had_dropped, uint32_t* max_hits
 #ifdef STRATA_WITH_LOOP
-                                , uint64_t loop_key = 0) {
-#else
-                                ) {
+                                , uint64_t loop_key = 0
 #endif
+                                , std::vector<std::pair<uint64_t, SavedConversation>>* taken = nullptr) {
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -1069,7 +1084,9 @@ private:
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 if (had_dropped) *had_dropped = true;
                 if (max_hits && e.gdsf_hits > *max_hits) *max_hits = e.gdsf_hits;
-                bytes_ -= e.bytes();
+                const size_t n = e.bytes();
+                if (taken) taken->emplace_back(serials_[i], std::move(entries_[i]));
+                bytes_ -= n;
                 erase(i);
                 ++dropped;
                 continue;
@@ -1131,19 +1148,67 @@ private:
     std::function<void(SavedConversation&&)> sink_;   // P2: where an evicted conversation goes (set_evict_sink)
 };
 
-/// A write to the SSD tier instead of a park (idle, stop): the RAM copies it supersedes go only once it is written, judged
-/// by the written image itself - its live state and the complete checkpoint chain it carries - not by the caller's working
-/// list (a layer split's capture moves that apart).  `ok`: the write succeeded; a refused or failed one drops nothing, so
-/// the shorter copies stay for a later write.  Returns how many were dropped.
-inline size_t conversation_drop_superseded_by_written(ConversationCache& cache, const SavedConversation& written, bool ok,
-                                                      std::vector<size_t>* gone = nullptr) {
-    if (!ok) return 0;
+/// The parked copies a new snapshot of the same conversation supersedes, set aside while it is decided where the snapshot goes
+/// (a persistent SSD tier): the cache and its budget are as if they had been dropped, but nothing is lost yet.  release() drops
+/// them: the snapshot is on the SSD tier or parked, or its capture needs their memory (room()).  Without it (the snapshot was
+/// refused, or its write failed) they return to their places.
+class SupersededCopies {
+public:
+    explicit SupersededCopies(ConversationCache& cache) : cache_(cache) {}
+    SupersededCopies(const SupersededCopies&) = delete;
+    SupersededCopies& operator=(const SupersededCopies&) = delete;
+    ~SupersededCopies() {
+        for (auto& c : copies_) try { (void) cache_.restore(c.first, std::move(c.second)); } catch (...) {}
+    }
+    /// as ConversationCache::drop_superseded.  `checkpoints` is the complete chain (before a layer split's capture moves it apart)
+    void take(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+              const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, std::vector<size_t>* tokens = nullptr
 #ifdef STRATA_WITH_LOOP
-    return cache.drop_superseded(written.live.ids, written.live.imgs, written.checkpoints, written.cvec, gone, written.loop_key);
-#else
-    return cache.drop_superseded(written.live.ids, written.live.imgs, written.checkpoints, written.cvec, gone);
+              , uint64_t loop_key = 0
 #endif
-}
+              ) {
+#ifdef STRATA_WITH_LOOP
+        (void) cache_.drop_superseded(ids, images, checkpoints, cvec, tokens, loop_key, &copies_);
+#else
+        (void) cache_.drop_superseded(ids, images, checkpoints, cvec, tokens, &copies_);
+#endif
+    }
+    /// Whether `need` bytes (the snapshot and its floor) fit in `available` RAM once they are dropped (false when it is unknown)
+    bool fits(std::optional<uint64_t> available, uint64_t need) const { return room(available, need) != Room::no; }
+    /// The snapshot fits only instead of them: drops them, and `reread(how many)` gives the free RAM again, as less than their
+    /// bytes can come back.  Then it must still cover the snapshot, with its floor for a park in RAM, without it for a write
+    /// `to_tier` (held for the write only): a lost snapshot is better than a system out of memory.  Before that, a write
+    /// `to_tier` drops them only if `tier_takes()`.  False with them still here: they were not dropped.
+    template <class TierTakes, class Reread>
+    bool make_way(std::optional<uint64_t> available, uint64_t snapshot, uint64_t floor, bool to_tier, TierTakes&& tier_takes,
+                  Reread&& reread) {
+        const uint64_t need = snapshot > UINT64_MAX - floor ? UINT64_MAX : snapshot + floor;
+        if (room(available, need) != Room::instead || (to_tier && !tier_takes())) return false;
+        const std::optional<uint64_t> now = reread(release());
+        return now && *now >= (to_tier ? snapshot : need);
+    }
+    uint64_t bytes() const {
+        uint64_t n = 0;
+        for (const auto& c : copies_) n += c.second.bytes();
+        return n;
+    }
+    size_t release() {
+        const size_t n = copies_.size();
+        copies_.clear();
+        return n;
+    }
+    size_t size() const { return copies_.size(); }
+
+private:
+    enum class Room { no, instead, beside };
+    Room room(std::optional<uint64_t> available, uint64_t need) const {
+        if (!available) return Room::no;
+        if (*available >= need) return Room::beside;
+        return need - *available <= bytes() ? Room::instead : Room::no;
+    }
+    ConversationCache& cache_;
+    std::vector<std::pair<uint64_t, SavedConversation>> copies_;   // (its serial, the copy)
+};
 
 /// A layer split's RAM eviction for an SSD read: its eviction cannot write a conversation, so the next victim may go only
 /// when `on_ssd` says it is on the SSD tier already.  False: nothing may go (the read is refused for RAM instead).

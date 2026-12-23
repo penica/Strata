@@ -1136,9 +1136,9 @@ int main() {
         check(s.tokens == (int64_t) history.size() - 2, "SUB resumes from its last turn boundary");
     }
     {
-        // ST-07 IR1 N1: a write to the SSD tier instead of a park drops the RAM copy it supersedes by the WRITTEN image's
-        // chain - here a copy a turn back whose tail the client re-rendered, superseded only through the checkpoint rule.
-        // A layer split's capture moves the caller's chain apart, so judging by that list (empty) missed it.
+        // A write to the SSD tier instead of a park drops the RAM copy it supersedes by the complete checkpoint chain -
+        // here a copy a turn back whose tail the client re-rendered, superseded only through the checkpoint rule.
+        // A layer split's capture moves the caller's chain apart, so the copies are taken before it (SupersededCopies).
         auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
         auto with = [](std::vector<int32_t> prefix, std::initializer_list<int32_t> more) {
             prefix.insert(prefix.end(), more); return prefix;
@@ -1160,13 +1160,21 @@ int main() {
             }
             check(cache.drop_superseded(written.live.ids, written.live.imgs, {}, written.cvec) == 0 && cache.size() == 1,
                   "N1: by an emptied working chain the re-rendered copy is not found (the defect)");
-            check(conversation_drop_superseded_by_written(cache, written, false) == 0 && cache.size() == 1,
-                  split ? "N1: split, refused write: the shorter copy stays" : "N1: refused write: the shorter copy stays");
+            {
+                SupersededCopies older(cache);
+                older.take(written.live.ids, written.live.imgs, written.checkpoints, written.cvec);
+                check(older.size() == 1 && cache.size() == 0, "N1: set aside for the write");
+            }
+            check(cache.size() == 1, split ? "N1: split, refused write: the shorter copy is back" : "N1: refused write: the shorter copy is back");
             std::vector<size_t> gone;
-            check(conversation_drop_superseded_by_written(cache, written, true, &gone) == 1 && cache.size() == 0 &&
-                  gone.size() == 1 && gone[0] == 7,
-                  split ? "N1: split, written: the re-rendered copy goes by the written chain"
-                        : "N1: written: the re-rendered copy goes by the written chain");
+            {
+                SupersededCopies older(cache);
+                older.take(written.live.ids, written.live.imgs, written.checkpoints, written.cvec, &gone);
+                check(older.release() == 1, "N1: written: released");
+            }
+            check(cache.size() == 0 && gone.size() == 1 && gone[0] == 7,
+                  split ? "N1: split, written: the re-rendered copy goes by the complete chain"
+                        : "N1: written: the re-rendered copy goes by the complete chain");
         }
     }
     {
