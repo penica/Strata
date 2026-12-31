@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <cstdlib>
 #include <filesystem>
@@ -665,6 +666,216 @@ int main() {
         check(r_prog >= 1 && r_last_done >= (1u << 20), "progress: take_serial fires progress callbacks");
         sp.close();
     }
+    {   // --session-min-free-mib on every write.  Simulated disk: free space is what the tier's files leave of `disk`.
+        constexpr uint64_t MiB = uint64_t(1) << 20, floor = 4096 * MiB;
+        const fs::path froot = fs::temp_directory_path() / ("strata-spill-floor-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{61, 62};
+        auto img = [](int32_t tag) {
+            SavedConversation s;
+            s.live.ids = {tag, tag + 1};
+            s.live.gdn.assign(1 << 20, (uint8_t) tag);
+            s.cvec = true;
+            return s;
+        };
+        std::string e;
+        ConversationSpill sp;
+        check(sp.open(froot, 5 * MiB, e, nullptr, &id) && sp.persistent(), "floor: a persistent tier for three entries");
+        const fs::path dir = sp.dir();   // (read once: put() asks for the free space under its lock)
+        auto on_disk = [&] {
+            uint64_t b = 0; std::error_code e2;
+            for (const auto& f : fs::directory_iterator(dir, e2)) if (f.is_regular_file(e2)) b += f.file_size(e2);
+            return b;
+        };
+        uint64_t disk = floor + 100 * MiB;
+        SessionWriteOptions wo;
+        wo.min_free_bytes = floor;
+        wo.free_space = [&](const std::string&, uint64_t& out) { out = disk - on_disk(); return true; };
+        SessionError kind = SessionError::io;
+        check(session_space_ok("x", 100 * MiB, wo, e) && !session_space_ok("x", 100 * MiB + 1, wo, e, &kind) && kind == SessionError::storage,
+              "floor: exactly the minimum left passes, a byte less does not");
+        for (int32_t k = 1; k <= 3; ++k) check(sp.put(img(10 * k), id, e, nullptr, wo, &kind) && kind == SessionError::none, "floor: room: written");
+        disk = floor + on_disk() - 2 * MiB;   // the disk is under the minimum: not even all three entries' room is enough
+        const uint64_t before = on_disk();
+        check(!sp.put(img(40), id, e, nullptr, wo, &kind) && kind == SessionError::storage, "floor: a write that would pass the minimum is refused");
+        check(e == "not enough disk space (2 MiB with the writes in flight plus a reserve of 4096 MiB needed, 4094 MiB free and " + std::to_string(sp.bytes() >> 20) +
+              " MiB in entries that could go)", "floor: the refusal names the write's size, not what is missing");
+        check(sp.size() == 3 && on_disk() == before && sp.budget().reserved == 0, "floor: the refused write evicted nothing and left no file");
+        disk = floor + on_disk() + 3 * MiB / 2;   // now it is: what the cap evicts counts as free
+        check(sp.put(img(40), id, e, nullptr, wo, &kind) && sp.size() == 3 && disk - on_disk() >= floor, "floor: a full tier still takes a write it makes room for");
+        check(sp.best(std::vector<int32_t>{10, 11, 0}, {}, true).tokens == 0, "floor: ...by its least recently used entry");
+        disk = floor + on_disk() - MiB / 2;   // under the minimum before the write, but the tier's own entries are enough
+        check(sp.put(img(45), id, e, nullptr, wo, &kind) && sp.size() == 1 && disk - on_disk() >= floor,
+              "floor: under the minimum the tier makes room with its own entries");
+        disk = floor + on_disk() - MiB;
+        check(session_space_ok("x", MiB, wo, e, nullptr, nullptr, 2 * MiB) && !session_space_ok("x", MiB + 1, wo, e, nullptr, nullptr, 2 * MiB),
+              "floor: ...exactly enough with what is freed passes, a byte less does not");
+        while (sp.size() > 0) sp.drop(0);
+        disk = floor + 5 * MiB / 2;   // room for one write, not for two at once
+        SessionWriteOptions outer = wo;
+        bool tried = false, second = true;
+        outer.progress = [&](uint64_t, uint64_t) {   // (another write while this one is in flight)
+            if (tried) return;
+            tried = true;
+            std::string e2;
+            second = sp.put(img(60), id, e2, nullptr, wo);
+        };
+        check(sp.put(img(50), id, e, nullptr, outer) && tried && !second, "floor: a write in flight counts");
+        SessionWriteOptions beat = wo;   // the minimum and the watchdog's callbacks in one set of options, as the engine passes them
+        int beats = 0, phases = 0;
+        beat.progress = [&](uint64_t, uint64_t) { ++beats; };
+        beat.phase = [&](const char*, uint64_t) { ++phases; };
+        disk = floor + on_disk();
+        check(!sp.put(img(80), id, e, nullptr, beat, &kind) && kind == SessionError::storage && beats == 0 && phases == 0 && sp.size() == 1,
+              "floor: with callbacks set the minimum still refuses, before the file is begun");
+        disk = floor + on_disk() + 5 * MiB / 2;
+        check(sp.put(img(80), id, e, nullptr, beat, &kind) && beats > 0 && phases > 0, "floor: ...and an accepted write reports to them");
+        while (sp.size() > 0) sp.drop(0);
+        SessionWriteOptions exact = wo;   // room for the file as put() estimates it, not for its index file
+        uint64_t room = floor + img(90).bytes() + MiB;
+        exact.free_space = [&](const std::string&, uint64_t& out) { out = room; return true; };
+        check(!sp.put(img(90), id, e, nullptr, exact, &kind) && kind == SessionError::storage, "floor: the index file counts");
+        room += 4096;
+        check(sp.put(img(90), id, e, nullptr, exact, &kind) && sp.size() == 1, "floor: ...with room for it: written");
+        int asked = 0;   // another program fills the disk between the tier's check and the file write
+        exact.free_space = [&](const std::string&, uint64_t& out) { out = asked++ == 0 ? 2 * floor : floor; return true; };
+        const uint64_t held = on_disk();
+        check(!sp.put(img(91), id, e, nullptr, exact, &kind) && kind == SessionError::storage && asked == 2 && on_disk() == held && sp.budget().reserved == 0,
+              "floor: the file write checks once more");
+        disk = 0;
+        wo.free_space = [](const std::string&, uint64_t&) { return false; };
+        check(!sp.put(img(70), id, e, nullptr, wo, &kind) && kind == SessionError::io, "floor: free space unknown: refused");
+        wo.min_free_bytes = 0;
+        check(sp.put(img(70), id, e, nullptr, wo, &kind), "floor: 0 is no check");
+        sp.close();
+        fs::remove_all(froot, ec);
+    }
+    {   // the same with the disk's real free space: another file fills it while the tier is open; the old entry must survive the refusal and a restart
+        constexpr uint64_t MiB = uint64_t(1) << 20;
+        const fs::path nroot = fs::temp_directory_path() / ("strata-spill-native-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{71, 72};
+        SavedConversation old, longer;
+        old.live.ids = {1, 2, 3};
+        for (uint64_t i = 0; i < MiB; ++i) old.live.gdn.push_back((uint8_t) (i * 31 >> 3));
+        old.cvec = true;
+        longer = old;
+        longer.live.ids.push_back(4);
+        std::string e;
+        std::error_code e2;
+        auto avail = [&] { const fs::space_info i = fs::space(nroot, e2); return e2 ? 0 : (uint64_t) i.available; };
+        ConversationSpill sp;
+        check(sp.open(nroot, 5 * MiB / 2, e, nullptr, &id) && sp.persistent() && sp.put(old, id, e), "native: a persistent tier with room for one entry");
+        const uint64_t start = avail();
+        SessionWriteOptions wo;   // (no free_space: the file system is asked)
+        wo.min_free_bytes = start > 128 * MiB ? start - 32 * MiB : 0;
+        if (wo.min_free_bytes) {
+            std::vector<char> block(MiB);   // (random, so that a compressing file system cannot shrink it)
+            std::mt19937 rng(1);
+            for (char& c : block) c = (char) rng();
+            std::ofstream fill(nroot / "fill", std::ios::binary);
+            for (int i = 0; i < 64; ++i) fill.write(block.data(), (std::streamsize) block.size());
+        }
+        auto under = [&] { return avail() + 16 * MiB < wo.min_free_bytes; };
+        SessionError kind = SessionError::none;
+        const bool before = under(), refused = !sp.put(longer, id, e, nullptr, wo, &kind), after = under();
+        const uint64_t reserved = sp.budget().reserved;
+        sp.close();
+        fs::remove(nroot / "fill", e2);
+        if (before && after) {   // (other programs use this disk too: it counts only if the space was short on both sides of the write)
+            size_t adopted = 0;
+            SavedConversation back;
+            check(refused && kind == SessionError::storage && reserved == 0, "native: under the minimum: refused");
+            check(sp.open(nroot, 5 * MiB / 2, e, nullptr, &id, &adopted) && adopted == 1 && sp.take(0, id, {}, back, e) &&
+                  back.live.ids == old.live.ids && back.live.gdn == old.live.gdn, "native: after a restart the old entry is read back in full");
+            sp.close();
+        } else std::printf("native: too little disk space here, or it did not fall as expected: refusal not tested\n");
+        fs::remove_all(nroot, ec);
+    }
+    {   // the idle writer on a tier smaller than the parked set, driven as generate.cpp's spill_live and spill_persist_one drive it
+        constexpr uint64_t MiB = uint64_t(1) << 20;
+        const fs::path groot = fs::temp_directory_path() / ("strata-spill-guard-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{51, 52};
+        auto img = [](int32_t tag) {
+            SavedConversation s;
+            s.live.ids = {1000 + tag, 7};
+            s.live.gdn.assign(1 << 20, (uint8_t) tag);
+            s.cvec = true;
+            return s;
+        };
+        auto key = [](const SavedConversation& s) { return (uint64_t) s.live.ids[0] * 1000003ull + s.live.ids.size(); };
+        std::vector<SavedConversation> parked;
+        for (int32_t k = 0; k < 12; ++k) parked.push_back(img(k));
+        SavedConversation live = img(100);
+        std::string e;
+        ConversationSpill sp;
+        check(sp.open(groot, 17 * MiB / 2, e, nullptr, &id), "idle: a tier for 7 of 12");
+        SpillWriteGuard g([&](uint64_t serial) { return sp.holds(serial); });
+        uint64_t avail = UINT64_MAX / 2;
+        SessionWriteOptions wo;
+        wo.min_free_bytes = 1;
+        wo.free_space = [&](const std::string&, uint64_t& out) { out = avail; return true; };
+        std::vector<int> writes(parked.size(), 0);
+        int live_writes = 0;
+        auto write = [&](const SavedConversation& s, uint64_t keep) {
+            uint64_t serial = 0;
+            SessionError kind = SessionError::none;
+            if (sp.put(s, id, e, &serial, wo, &kind, keep)) { g.written(key(s), serial); return true; }
+            g.refused(key(s), kind);
+            return false;
+        };
+        auto idle_period = [&] {   // how many were written (at most 100)
+            g.next_period();
+            int n = 0;
+            for (bool more = true; more && n < 100;) {
+                more = false;
+                if (!g.skip(key(live), true) && write(live, 0)) { ++live_writes; ++n; more = true; continue; }
+                for (size_t i = 0; i < parked.size() && !more; ++i)
+                    if (!g.skip(key(parked[i])) && write(parked[i], g.held(key(live), true))) { ++writes[i]; ++n; more = true; }
+            }
+            return n;
+        };
+        check(idle_period() == 13 && live_writes == 1 && std::count(writes.begin(), writes.end(), 1) == 12, "idle: one pass writes each once");
+        check(sp.size() == 7 && g.held(key(live), true) != 0, "idle: the live conversation is among the 7 the tier keeps");
+        check(idle_period() == 0 && idle_period() == 0, "idle: then quiet");
+        // (a park of the live conversation as it stands: the tier keeps its entry, #11200, or the guard would take it for pushed out)
+        check(sp.drop_superseded(live.live.ids, {}, true).empty() && g.held(key(live)) != 0, "idle: parked unchanged, it is still on the tier");
+        parked[2].live.ids.push_back(9);
+        check(idle_period() == 1 && writes[2] == 2, "idle: a conversation that changed is written again");
+        sp.drop_serial(g.held(key(live), true));   // (an eviction from RAM took its place on the tier)
+        check(idle_period() == 1 && live_writes == 2, "idle: the live conversation is written back");
+        parked[5].live.ids.push_back(9);
+        avail = 0;
+        check(idle_period() == 0, "idle: no disk space: not written");
+        avail = UINT64_MAX / 2;
+        check(g.skip(key(parked[5])), "idle: not tried again in the same period");
+        check(idle_period() == 1 && writes[5] == 2, "idle: written in the next period, once there is space");
+        parked[6].live.ids.push_back(9);
+        parked[6].live.gdn.assign(16 << 20, 1);
+        check(idle_period() == 0 && !sp.put(parked[6], id, e, nullptr, wo) && sp.size() > 0, "idle: larger than the tier: refused");
+        g.next_period();
+        check(g.skip(key(parked[6])), "idle: ...and not tried again in that state");
+        {   // room for the kept entry only: the write is refused and nothing goes
+            ConversationSpill one;
+            uint64_t kept = 0;
+            SessionError kind = SessionError::io;
+            check(one.open(groot / "one", 5 * MiB / 2, e) && one.put(live, id, e, &kept), "keep: a tier for one entry");
+            check(!one.put(parked[0], id, e, nullptr, {}, &kind, kept) && kind == SessionError::none && one.find(kept), "keep: never evicted for this write");
+            check(one.put(parked[0], id, e) && !one.find(kept), "keep: without it the entry goes, as before");
+        }
+        {   // a file larger than its estimate: what goes for it afterwards is not the kept entry either
+            ConversationSpill t;
+            uint64_t live = 0;
+            check(t.open(groot / "trim", 5 * MiB, e, nullptr, &id) && t.put(img(200), id, e, &live) && t.put(img(201), id, e), "trim: two entries");
+            SavedConversation grows = img(202);
+            SessionWriteOptions grow;
+            grow.min_free_bytes = 1;
+            grow.free_space = [&](const std::string&, uint64_t& out) { grows.live.gdn.resize(3 * MiB); out = avail; return true; };   // (after the estimate)
+            check(t.put(grows, id, e, nullptr, grow, nullptr, live) && t.size() == 2 && t.holds(live) && !t.budget().over(), "trim: the kept entry stays");
+        }
+        g.clear();
+        check(!g.skip(key(parked[6])), "idle: clear() forgets everything");
+        sp.close();
+        fs::remove_all(groot, ec);
+    }
     {   // a grown conversation: its older copies, in RAM and on the tier, go only once the new snapshot is safe
         constexpr uint64_t MiB = uint64_t(1) << 20;
         const fs::path croot = fs::temp_directory_path() / ("strata-spill-commit-" + std::to_string(std::random_device{}()));
@@ -885,6 +1096,97 @@ int main() {
         }
         sp.close();
         fs::remove_all(croot, ec);
+    }
+    {   // A replacement must preserve the recoverable snapshot while the disk floor is enforced.
+        enum class Scenario { below_floor, unknown_space, shrinking_space, rename_error, tight_space, replace, keep };
+        const struct {
+            Scenario scenario;
+            const char* name;
+            SessionError error;
+            int probes;
+            bool reaches_rename;
+        } cases[] = {
+            {Scenario::below_floor, "below floor", SessionError::storage, 2, false},
+            {Scenario::unknown_space, "unknown free space", SessionError::io, 1, false},
+            {Scenario::shrinking_space, "space shrinks between checks", SessionError::storage, 2, false},
+            {Scenario::rename_error, "rename returns EIO", SessionError::io, 2, true},
+            {Scenario::tight_space, "room only if the old file goes first", SessionError::none, 3, true},
+            {Scenario::replace, "successful replacement", SessionError::none, 2, true},
+            {Scenario::keep, "protected serial", SessionError::none, 0, false},
+        };
+        constexpr uint64_t MiB = uint64_t(1) << 20, floor = 4 * GiB, cap = 5 * MiB / 2;
+        const SessionFileIdentity id{71, 72};
+        SavedConversation older;
+        older.live.ids = {1, 2, 3};
+        older.live.gdn.assign(MiB, 7);
+        older.cvec = true;
+        SavedConversation grown = older;
+        grown.live.ids.push_back(4);
+        grown.live.gdn.assign(MiB, 8);
+        for (const auto& test : cases) {
+            auto expect = [&](bool ok, const char* what) {
+                check(ok, (std::string(test.name) + ": " + what).c_str());
+            };
+            const auto path = root / "replacement-floor" / test.name;
+            const bool early_eviction = test.scenario == Scenario::tight_space;
+            const bool succeeds = test.scenario == Scenario::replace || early_eviction;
+            std::string error;
+            ConversationSpill spill;
+            uint64_t old_serial = 0, new_serial = 0;
+            const bool seeded = spill.open(path, cap, error, nullptr, &id) && spill.persistent() &&
+                                spill.put(older, id, error, &old_serial) && spill.size() == 1;
+            expect(seeded, "seed one persistent snapshot");
+            if (!seeded) continue;
+            const auto old_file = spill.entry(0).file;
+            const uint64_t old_bytes = spill.bytes();
+            int probes = 0;
+            bool began = false, reached_rename = false, old_exists_at_rename = false;
+            SessionWriteOptions opts;
+            opts.min_free_bytes = floor;
+            opts.free_space = [&](const std::string&, uint64_t& out) {
+                ++probes;
+                out = floor + 10 * MiB;
+                if (test.scenario == Scenario::below_floor ||
+                    (test.scenario == Scenario::shrinking_space && probes > 1)) out = floor - 2 * MiB;
+                if (test.scenario == Scenario::tight_space)
+                    out = floor + 3 * MiB / 2 + (fs::exists(old_file) ? 0 : old_bytes);
+                return test.scenario != Scenario::unknown_space;
+            };
+            opts.progress = [&](uint64_t, uint64_t) { began = true; };
+            opts.fault = [&](const char* step) {
+                if (std::string(step) != "rename") return 0;
+                reached_rename = true;
+                old_exists_at_rename = fs::exists(old_file);
+                return test.scenario == Scenario::rename_error ? EIO : 0;
+            };
+            const uint64_t keep = test.scenario == Scenario::keep ? old_serial : 0;
+            SessionError kind = SessionError::none;
+            const bool wrote = spill.put(grown, id, error, &new_serial, opts, &kind, keep);
+            expect(wrote == succeeds && kind == test.error, "write result and error kind");
+            expect(probes == test.probes && began == test.reaches_rename && reached_rename == test.reaches_rename,
+                   "reaches the expected free-space checks and write stage");
+            if (test.reaches_rename)
+                expect(old_exists_at_rename == !early_eviction, "old snapshot state at rename");
+            expect(spill.size() == 1 && spill.holds(old_serial) == !succeeds && (new_serial != 0) == succeeds,
+                   "retains exactly the expected serial");
+            expect(spill.budget().reserved == 0 && !spill.budget().over(), "releases its reservation");
+            if (!succeeds && spill.holds(old_serial)) {
+                // A stale replacement mark would let this write through the cap with the kept entry.
+                opts.free_space = [=](const std::string&, uint64_t& out) { out = floor + 10 * MiB; return true; };
+                opts.progress = {};
+                opts.fault = {};
+                expect(!spill.put(grown, id, error, nullptr, opts, &kind, old_serial) && kind == SessionError::none,
+                       "the retained entry counts against the budget");
+            }
+            spill.close();
+            size_t adopted = 0;
+            SavedConversation restored;
+            const SavedConversation& expected = succeeds ? grown : older;
+            expect(spill.open(path, cap, error, nullptr, &id, &adopted) && adopted == 1 &&
+                   spill.take_serial(succeeds ? new_serial : old_serial, id, {}, restored, error) &&
+                   restored.live.ids == expected.live.ids && restored.live.gdn == expected.live.gdn &&
+                   restored.cvec == expected.cvec, "reopens and restores the serial, tokens and full payload");
+        }
     }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
